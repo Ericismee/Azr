@@ -176,12 +176,12 @@ pub fn list(own_pid: u32) -> Vec<Win> {
     ctx.out
 }
 
-/// Best candidate for an app's real window: titled, uncloaked, not an IME or
-/// helper window. Prefers a visible window over a hidden one, then the largest.
+/// Best candidate for an app's real window: titled, not an IME or helper
+/// window. Prefers a non-cloaked visible window, then the largest.
 pub fn main_window_of(pid: u32) -> Option<isize> {
     struct Ctx {
         pid: u32,
-        best: Option<(isize, bool, i32)>,
+        best: Option<(isize, bool, bool, i32)>,
     }
     unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -225,11 +225,10 @@ pub fn main_window_of(pid: u32) -> Option<isize> {
         let _ = GetWindowRect(hwnd, &mut r);
         let area = (r.right - r.left) * (r.bottom - r.top);
         let visible = IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool();
-        if ctx
-            .best
-            .map_or(true, |(_, sv, sa)| (visible, area) > (sv, sa))
-        {
-            ctx.best = Some((hwnd.0 as isize, visible, area));
+        let usable = !is_cloaked(hwnd);
+        let rank = (usable, visible, area);
+        if ctx.best.map_or(true, |(_, su, sv, sa)| rank > (su, sv, sa)) {
+            ctx.best = Some((hwnd.0 as isize, usable, visible, area));
         }
         BOOL(1)
     }
@@ -237,7 +236,7 @@ pub fn main_window_of(pid: u32) -> Option<isize> {
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut ctx as *mut Ctx as isize));
     }
-    ctx.best.map(|(h, _, _)| h)
+    ctx.best.map(|(h, _, _, _)| h)
 }
 
 pub fn windows_of(pid: u32) -> Vec<isize> {
