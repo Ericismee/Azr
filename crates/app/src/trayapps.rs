@@ -2,8 +2,6 @@ use azr_platform::launch;
 use azr_platform::process;
 use azr_platform::tray::TrayApp;
 use azr_platform::wins::{enumerate, focus};
-use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -11,40 +9,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMAXIMIZED, WM_CLOSE,
 };
 
-static STATES: Mutex<Option<HashMap<isize, bool>>> = Mutex::new(None);
-
-fn states() -> std::sync::MutexGuard<'static, Option<HashMap<isize, bool>>> {
-    STATES.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 pub fn list() -> Vec<TrayApp> {
-    let apps = azr_platform::tray::tray_apps(std::process::id());
-    let mut states = states();
-    let map = states.get_or_insert_with(HashMap::new);
-    for app in &apps {
-        for &pid in &app.pids {
-            let Some(h) = enumerate::main_window_of(pid) else {
-                continue;
-            };
-            let hwnd = HWND(h as *mut _);
-            if unsafe { IsWindowVisible(hwnd).as_bool() } && !focus::is_minimized(h) {
-                map.insert(h, unsafe { IsZoomed(hwnd).as_bool() });
-            }
-        }
-    }
-    apps
+    azr_platform::tray::tray_apps(std::process::id())
 }
 
-/// Brings the app's real window back, or launches its executable if no window
-/// was found.
+/// Starts the app again and lets it restore its own window. Showing a hidden
+/// Electron window directly leaves parts of its UI in the state from before it
+/// was closed.
 pub fn open(app: &TrayApp) -> bool {
+    if let Some(path) = enumerate::exe_path_of_pid(app.pids[0]) {
+        launch::open(&path);
+        return true;
+    }
     for &pid in &app.pids {
         if let Some(h) = enumerate::main_window_of(pid) {
-            let maximized = states()
-                .as_ref()
-                .and_then(|m| m.get(&h).copied())
-                .unwrap_or(false)
-                || unsafe { IsZoomed(HWND(h as *mut _)).as_bool() };
+            let maximized = unsafe { IsZoomed(HWND(h as *mut _)).as_bool() };
             unsafe {
                 let _ = ShowWindow(
                     HWND(h as *mut _),
@@ -55,17 +34,8 @@ pub fn open(app: &TrayApp) -> bool {
                     },
                 );
             }
-            states()
-                .get_or_insert_with(HashMap::new)
-                .insert(h, maximized);
-            if focus::force_foreground(h) {
-                return true;
-            }
+            return focus::force_foreground(h);
         }
-    }
-    if let Some(path) = enumerate::exe_path_of_pid(app.pids[0]) {
-        launch::open(&path);
-        return true;
     }
     false
 }
