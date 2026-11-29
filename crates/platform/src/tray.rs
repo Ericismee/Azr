@@ -52,6 +52,16 @@ fn file_name(path: &str) -> String {
         .to_lowercase()
 }
 
+fn normalize_path(path: &str) -> String {
+    let mut s = path.trim();
+    if s.starts_with('{') {
+        if let Some(end) = s.find('}') {
+            s = &s[end + 1..];
+        }
+    }
+    s.replace('/', "\\").to_lowercase()
+}
+
 fn read_value(key: HKEY, name: &str) -> Option<String> {
     let n = wide(name);
     let mut ty = REG_SZ;
@@ -137,7 +147,7 @@ fn registry_names() -> Vec<(String, String)> {
                         let file = file_name(&path);
                         if !file.is_empty() && !SYSTEM_TRAY.contains(&file.as_str()) {
                             let tip = read_value(key, "InitialTooltip").unwrap_or_default();
-                            out.push((file, tip.trim().to_string()));
+                            out.push((normalize_path(&path), tip.trim().to_string()));
                         }
                     }
                 }
@@ -249,7 +259,7 @@ fn stream_names() -> Vec<String> {
             for path in exe_paths(&decoded) {
                 let file = file_name(&path);
                 if !file.is_empty() && !SYSTEM_TRAY.contains(&file.as_str()) {
-                    out.push(file);
+                    out.push(normalize_path(&path));
                 }
             }
         }
@@ -338,35 +348,56 @@ fn display_name(exe: &str, tooltip: &str, path: Option<&str>) -> String {
 /// executable is grouped, so quitting terminates the whole app.
 pub fn tray_apps(own_pid: u32) -> Vec<TrayApp> {
     let mut tips: HashMap<String, String> = HashMap::new();
-    for (file, tip) in registry_names() {
-        let slot = tips.entry(file).or_default();
+    for (path, tip) in registry_names() {
+        let slot = tips.entry(path).or_default();
         if slot.is_empty() {
             *slot = tip;
         }
     }
-    for file in stream_names() {
-        tips.entry(file).or_default();
+    for path in stream_names() {
+        tips.entry(path).or_default();
     }
     if tips.is_empty() {
         return Vec::new();
     }
+    let mut by_file: HashMap<String, Vec<String>> = HashMap::new();
+    for path in tips.keys() {
+        by_file
+            .entry(file_name(path))
+            .or_default()
+            .push(path.clone());
+    }
     let mut groups: HashMap<String, Vec<u32>> = HashMap::new();
     for (pid, file) in processes() {
-        if pid == 0 || pid == own_pid || !tips.contains_key(&file) {
+        if pid == 0 || pid == own_pid {
             continue;
         }
-        groups.entry(file).or_default().push(pid);
+        let Some(image) = enumerate::exe_path_of_pid(pid) else {
+            continue;
+        };
+        let path = normalize_path(&image);
+        let matched = if tips.contains_key(&path) {
+            Some(path)
+        } else {
+            by_file
+                .get(&file)
+                .filter(|candidates| candidates.len() == 1)
+                .and_then(|candidates| candidates.first().cloned())
+        };
+        if let Some(path) = matched {
+            groups.entry(path).or_default().push(pid);
+        }
     }
     let mut out: Vec<TrayApp> = groups
         .into_iter()
-        .map(|(exe, mut pids)| {
+        .map(|(path, mut pids)| {
             pids.sort_unstable();
             pids.dedup();
-            let path = enumerate::exe_path_of_pid(pids[0]);
+            let exe = file_name(&path);
             let name = display_name(
                 &exe,
-                tips.get(&exe).map(String::as_str).unwrap_or(""),
-                path.as_deref(),
+                tips.get(&path).map(String::as_str).unwrap_or(""),
+                Some(&path),
             );
             TrayApp { name, exe, pids }
         })
@@ -404,6 +435,11 @@ mod tests {
     #[test]
     fn ignores_paths_without_exe() {
         assert!(exe_paths("C:\\Windows\\notepad.txt").is_empty());
+    }
+
+    #[test]
+    fn normalize_path_lowercases_and_uses_backslashes() {
+        assert_eq!(normalize_path("C:/Apps/App.EXE"), "c:\\apps\\app.exe");
     }
 
     #[test]
