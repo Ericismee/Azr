@@ -23,9 +23,6 @@ pub fn toggle() {
     if !st.shown {
         st.hidden.clear();
         for w in enumerate::list(std::process::id()) {
-            if focus::is_minimized(w.hwnd) {
-                continue;
-            }
             unsafe {
                 let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_MINIMIZE);
             }
