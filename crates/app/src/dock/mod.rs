@@ -436,7 +436,7 @@ impl Dock {
                 gfx,
                 _surface: surface,
                 stage,
-                stage_anim: spring(&host.compositor, 0.78, 150)?,
+                stage_anim: spring(&host.compositor, 0.78, 100)?,
                 panel,
                 content,
                 props: {
