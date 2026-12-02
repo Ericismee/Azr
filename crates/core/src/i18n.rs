@@ -523,6 +523,7 @@ const VI: &[(&str, &str)] = &[
     ("Lyrics folder (.lrc)", "Thư mục lời bài hát (.lrc)"),
     ("Smart", "Thông minh"),
     ("Dock hide delay (Smart mode)", "Ẩn Dock sau (chế độ Thông minh)"),
+    ("Automatically hide the menu bar", "Tự động ẩn thanh menu"),
     ("3 seconds", "3 giây"),
     ("5 seconds", "5 giây"),
     ("10 seconds", "10 giây"),
