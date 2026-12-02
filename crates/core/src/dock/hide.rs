@@ -113,7 +113,7 @@ mod tests {
     #[test]
     fn waits_for_the_configured_delay_without_resetting_on_refresh() {
         let start = Instant::now();
-        for seconds in [3, 5, 10] {
+        for seconds in [1, 3, 5, 10] {
             let delay = Duration::from_secs(seconds);
             let mut idle = IdleTimer::default();
             assert_eq!(idle.update(start, delay, false, false), Wait(delay));
