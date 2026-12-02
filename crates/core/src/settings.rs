@@ -586,7 +586,7 @@ impl Settings {
                         .unwrap_or(s.notch_round)
                 }
                 "dock_hide_delay" => {
-                    if let Ok(delay @ (3 | 5 | 10)) = v.parse() {
+                    if let Ok(delay @ (1 | 3 | 5 | 10)) = v.parse() {
                         s.dock_hide_delay = delay;
                     }
                 }
@@ -1225,6 +1225,7 @@ menubar_style=glass
     fn defaults_show_rail_visor_and_dock() {
         assert_eq!(Settings::parse("dock=smart").dock_hide_delay, 3);
         assert_eq!(Settings::parse("dock_hide_delay=8").dock_hide_delay, 3);
+        assert_eq!(Settings::parse("dock_hide_delay=1").dock_hide_delay, 1);
         let d = Settings::default();
         assert!(
             !d.takeover && d.menubar && d.notch_enabled && d.dock_enabled && d.notch.reserves()
