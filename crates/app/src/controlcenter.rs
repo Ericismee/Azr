@@ -457,6 +457,12 @@ impl Cc {
         if self.closing || self.panel.is_none() {
             return;
         }
+        unsafe {
+            let _ = KillTimer(Some(self.ctl), T_REMOVE);
+        }
+        self.pending_remove = None;
+        self.menu = None;
+        self.menu_kind = None;
         azr_platform::input::end_dismiss();
         self.intro_items.clear();
         self.edit = false;
@@ -493,9 +499,14 @@ impl Cc {
     fn finish_close(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.ctl), T_CLOSE);
+            let _ = KillTimer(Some(self.ctl), T_REMOVE);
         }
+        azr_platform::input::end_dismiss();
         self.closing = false;
         self.edit = false;
+        self.pending_remove = None;
+        self.menu = None;
+        self.menu_kind = None;
         if let Some(p) = self.panel.take() {
             let h = p.popup.hwnd;
             drop(p);
@@ -1937,6 +1948,9 @@ impl Cc {
 
     fn open_size_menu(&mut self, i: usize, x: f32, y: f32) {
         let Some(p) = self.panel.as_ref() else { return };
+        if i >= p.mods.len() {
+            return;
+        }
         let kind = p.mods[i].placed.kind;
         if !kind.resizable() {
             return;
@@ -1945,12 +1959,18 @@ impl Cc {
         let (rect, dpi, hwnd) = (p.popup.rect, p.dpi, p.popup.hwnd);
         let Some(gfx) = self.gfx.as_ref() else { return };
         if self.menu.is_none() {
+            let c = azr_platform::sys::conditions();
+            let tier = if !c.transparency || c.battery_saver || c.remote_session {
+                Tier::Solid
+            } else {
+                Tier::Full
+            };
             match Menu::new(
                 &self.comp,
                 hwnd,
                 dpi,
-                azr_platform::sys::screen_size(),
-                Tier::Full,
+                crate::display::selected().size(),
+                tier,
             ) {
                 Ok(m) => self.menu = Some(m),
                 Err(_) => return,
@@ -2905,7 +2925,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         changed = true;
                     }
                 }
-                if changed && c.panel.is_some() && !c.edit {
+                if changed && c.panel.is_some() && !c.edit && !c.closing {
                     c.build();
                 }
             });

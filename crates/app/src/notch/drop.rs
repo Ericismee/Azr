@@ -39,6 +39,10 @@ fn files(data: &IDataObject) -> Vec<String> {
         let Ok(mut medium) = data.GetData(&fmt) else {
             return out;
         };
+        if medium.tymed != TYMED_HGLOBAL.0 as u32 {
+            ReleaseStgMedium(&mut medium);
+            return out;
+        }
         let hdrop = HDROP(medium.u.hGlobal.0);
         let n = DragQueryFileW(hdrop, u32::MAX, None);
         for i in 0..n.min(200) {
@@ -107,7 +111,7 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> windows_core::Result<()> {
-        if *self.has_files.borrow() {
+        if self.has_files.replace(false) {
             self.post(LEAVE, &POINTL::default());
         }
         Ok(())
@@ -120,11 +124,14 @@ impl IDropTarget_Impl for Target_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> windows_core::Result<()> {
+        let was_active = self.has_files.replace(false);
         let list = data.as_ref().map(files).unwrap_or_default();
         let ok = !list.is_empty();
         if ok {
             *self.paths.borrow_mut() = list;
             self.post(DROP, pt);
+        } else if was_active {
+            self.post(LEAVE, pt);
         }
         if !effect.is_null() {
             unsafe { *effect = if ok { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
