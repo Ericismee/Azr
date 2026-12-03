@@ -69,7 +69,8 @@ impl Analyzer {
     }
 
     pub fn push(&mut self, mono: &[f32], mut emit: impl FnMut([f32; BANDS])) {
-        for &s in mono {
+        for &raw in mono {
+            let s = if raw.is_finite() { raw } else { 0.0 };
             let w =
                 0.5 * (1.0 - (2.0 * std::f32::consts::PI * self.fill as f32 / FFT as f32).cos());
             self.buf[self.fill] = s * w;
@@ -94,6 +95,11 @@ impl Analyzer {
                 n += 1;
             }
             let scaled = sum / n.max(1) as f32 * WEIGHT[i];
+            if !scaled.is_finite() {
+                self.prev[i] = FLOOR;
+                out[i] = FLOOR;
+                continue;
+            }
             if scaled > self.peaks[i] {
                 self.peaks[i] = scaled;
             } else {
@@ -101,7 +107,12 @@ impl Analyzer {
             }
             let target = (scaled / self.peaks[i].max(0.12)).min(1.0).powf(0.75);
             let smooth = if target > self.prev[i] { 0.10 } else { 0.20 };
-            let v = (self.prev[i] * smooth + target * (1.0 - smooth)).clamp(FLOOR, 1.0);
+            let raw_v = self.prev[i] * smooth + target * (1.0 - smooth);
+            let v = if raw_v.is_finite() {
+                raw_v.clamp(FLOOR, 1.0)
+            } else {
+                FLOOR
+            };
             self.prev[i] = v;
             out[i] = v;
         }
@@ -179,5 +190,23 @@ mod tests {
         assert_eq!(n, 3);
         a.push(&vec![0.1; FFT - 100], |_| n += 1);
         assert_eq!(n, 4, "sisa sampel dibawa ke panggilan berikutnya");
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_analyzer() {
+        let mut a = Analyzer::new();
+        let mut bad = vec![f32::NAN; FFT];
+        bad[0] = f32::INFINITY;
+        bad[1] = f32::NEG_INFINITY;
+        a.push(&bad, |b| {
+            assert!(
+                b.iter().all(|v| v.is_finite() && (FLOOR..=1.0).contains(v)),
+                "{b:?}"
+            );
+        });
+        let mut last = [0.0; BANDS];
+        a.push(&sine(937.5, 48_000.0, FFT * 20), |b| last = b);
+        assert!(last.iter().all(|v| v.is_finite()), "{last:?}");
+        assert!(last[2] > 0.9, "{last:?}");
     }
 }

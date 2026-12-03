@@ -12,21 +12,35 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 
-static OUT: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
-static PENDING: AtomicBool = AtomicBool::new(false);
+struct Shared {
+    out: [AtomicU32; BANDS],
+    pending: AtomicBool,
+}
 
-pub fn latest() -> [f32; BANDS] {
-    PENDING.store(false, Ordering::Relaxed);
-    let mut o = [0.0; BANDS];
-    for (i, v) in OUT.iter().enumerate() {
-        o[i] = f32::from_bits(v.load(Ordering::Relaxed));
+impl Shared {
+    fn new() -> Self {
+        Self {
+            out: [const { AtomicU32::new(0) }; BANDS],
+            pending: AtomicBool::new(false),
+        }
     }
-    o
 }
 
 pub struct Loopback {
     stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Loopback {
+    pub fn latest(&self) -> [f32; BANDS] {
+        self.shared.pending.store(false, Ordering::Relaxed);
+        let mut o = [0.0; BANDS];
+        for (i, v) in self.shared.out.iter().enumerate() {
+            o[i] = f32::from_bits(v.load(Ordering::Relaxed));
+        }
+        o
+    }
 }
 
 impl Drop for Loopback {
@@ -80,7 +94,8 @@ fn device_id(d: &IMMDevice) -> String {
 
 fn session(
     stop: &AtomicBool,
-    notify: &(dyn Fn() + Send),
+    shared: &Shared,
+    notify: &(dyn Fn() -> bool + Send),
     analyzer: &mut Analyzer,
 ) -> Result<(), &'static str> {
     unsafe {
@@ -155,11 +170,14 @@ fn session(
                 }
                 let _ = capture.ReleaseBuffer(frames);
                 analyzer.push(&mono, |b| {
-                    for (i, v) in b.iter().enumerate() {
-                        OUT[i].store(v.to_bits(), Ordering::Relaxed);
+                    if stop.load(Ordering::Relaxed) {
+                        return;
                     }
-                    if !PENDING.swap(true, Ordering::Relaxed) {
-                        notify();
+                    for (i, v) in b.iter().enumerate() {
+                        shared.out[i].store(v.to_bits(), Ordering::Relaxed);
+                    }
+                    if !shared.pending.swap(true, Ordering::AcqRel) && !notify() {
+                        shared.pending.store(false, Ordering::Release);
                     }
                 });
             }
@@ -169,14 +187,16 @@ fn session(
     }
 }
 
-pub fn start(notify: impl Fn() + Send + 'static) -> Loopback {
+pub fn start(notify: impl Fn() -> bool + Send + 'static) -> Loopback {
     let stop = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared::new());
     let flag = stop.clone();
+    let sh = shared.clone();
     let handle = std::thread::spawn(move || {
         let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
         let mut analyzer = Analyzer::new();
         while !flag.load(Ordering::Relaxed) {
-            if let Err(why) = session(&flag, &notify, &mut analyzer) {
+            if let Err(why) = session(&flag, &sh, &notify, &mut analyzer) {
                 crate::log::line("loopback", why);
                 for _ in 0..25 {
                     if flag.load(Ordering::Relaxed) {
@@ -192,6 +212,7 @@ pub fn start(notify: impl Fn() + Send + 'static) -> Loopback {
     });
     Loopback {
         stop,
+        shared,
         handle: Some(handle),
     }
 }
