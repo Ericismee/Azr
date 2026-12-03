@@ -1,7 +1,9 @@
 use azr_core::notch::download::{steam_libraries, steam_progress, vdf_value, Download, Source};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -12,6 +14,13 @@ pub struct Snapshot {
 
 pub struct Watch {
     pub snapshots: Receiver<Snapshot>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 const STORE_ICON: &str = "shell:AppsFolder\\Microsoft.WindowsStore_8wekyb3d8bbwe!App";
@@ -311,18 +320,24 @@ fn fake(kind: &str, t: f32) -> Snapshot {
 
 pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
     let (tx, rx) = channel::<Snapshot>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
     std::thread::spawn(move || {
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
+        let com_ok = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_MULTITHREADED,
-            );
-        }
+            )
+            .is_ok()
+        };
         if let Ok(kind) = std::env::var("AZR_FAKE_DOWNLOAD") {
             let t0 = Instant::now();
             let mut sent_done = false;
-            loop {
+            while !flag.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(500));
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 let s = fake(&kind, t0.elapsed().as_secs_f32());
                 if s.finished.is_some() {
                     if sent_done {
@@ -331,10 +346,14 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
                     sent_done = true;
                 }
                 if tx.send(s).is_err() {
-                    return;
+                    break;
                 }
                 notify();
             }
+            if com_ok {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+            }
+            return;
         }
         let store = store::Manager::new();
         let states: Vec<i32> = store
@@ -358,8 +377,16 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
         let mut prev: HashMap<String, Download> = HashMap::new();
         let mut last = Snapshot::default();
         let mut tick = 0u64;
-        loop {
-            std::thread::sleep(Duration::from_millis(1000));
+        while !flag.load(Ordering::Relaxed) {
+            for _ in 0..5 {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if flag.load(Ordering::Relaxed) {
+                break;
+            }
             tick += 1;
             let mut active: Vec<(String, Download)> = Vec::new();
             let mut finished: Option<Download> = None;
@@ -371,7 +398,10 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
                         source: Source::Store,
                         app: STORE_ICON.into(),
                         name: it.key.clone(),
-                        percent: Some(it.percent.clamp(0.0, 100.0) as f32),
+                        percent: it
+                            .percent
+                            .is_finite()
+                            .then(|| it.percent.clamp(0.0, 100.0) as f32),
                         bytes: it.bytes,
                     };
                     active.push((format!("store:{}", it.key), d));
@@ -492,7 +522,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
                         std::fs::read_to_string(path).ok().is_some_and(|acf| {
                             vdf_value(&acf, "StateFlags")
                                 .and_then(|f| f.parse::<u64>().ok())
-                                .is_some_and(|f| f & 4 != 0)
+                                .is_some_and(|f| (f & 4 != 0) && (f & (2 | 256 | 512 | 1024) == 0))
                         })
                     }
                     Source::Browser => false,
@@ -512,7 +542,7 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
             };
             if snap != last {
                 if tx.send(snap.clone()).is_err() {
-                    return;
+                    break;
                 }
                 notify();
                 last = Snapshot {
@@ -521,6 +551,12 @@ pub fn spawn(notify: impl Fn() + Send + 'static) -> Watch {
                 };
             }
         }
+        if com_ok {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
     });
-    Watch { snapshots: rx }
+    Watch {
+        snapshots: rx,
+        stop,
+    }
 }

@@ -21,7 +21,10 @@ pub struct Progress {
 pub struct Server {
     pub url: String,
     pub progress: Receiver<Progress>,
+    pub file_names: Vec<String>,
+    pub total_bytes: u64,
     stop: Arc<AtomicBool>,
+    #[cfg(test)]
     addr: SocketAddr,
 }
 
@@ -34,7 +37,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(300));
     }
 }
 
@@ -68,6 +70,7 @@ fn random_token() -> Result<String, String> {
 struct Shared {
     files: Vec<(String, String, u64)>,
     reached: Mutex<Vec<u64>>,
+    done: Mutex<Vec<bool>>,
     active: Mutex<usize>,
     tx: Mutex<Sender<Progress>>,
     last: Mutex<Instant>,
@@ -84,15 +87,12 @@ impl Shared {
         }
         *last = Instant::now();
         let reached = self.reached.lock().unwrap();
+        let done = self.done.lock().unwrap();
         let total: u64 = self.files.iter().map(|f| f.2).sum();
         let p = Progress {
             sent: reached.iter().sum(),
             total,
-            files_done: reached
-                .iter()
-                .zip(&self.files)
-                .filter(|(r, f)| **r >= f.2)
-                .count(),
+            files_done: done.iter().filter(|&&d| d).count(),
             active: *self.active.lock().unwrap() > 0,
         };
         let _ = self.tx.lock().unwrap().send(p);
@@ -211,12 +211,17 @@ fn serve(mut s: TcpStream, tok: &str, sh: &Shared, en: bool) {
     sh.report(true);
     let mut buf = vec![0u8; 64 * 1024];
     let mut sent = 0u64;
+    let mut completed = false;
     loop {
         if sh.stop.load(Ordering::Relaxed) || Instant::now() >= sh.expires {
             break;
         }
         let n = match f.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => {
+                completed = sent >= *size;
+                break;
+            }
+            Err(_) => break,
             Ok(n) => n,
         };
         if s.write_all(&buf[..n]).is_err() {
@@ -228,6 +233,9 @@ fn serve(mut s: TcpStream, tok: &str, sh: &Shared, en: bool) {
             reached[i] = reached[i].max(sent.min(*size));
         }
         sh.report(false);
+    }
+    if completed {
+        sh.done.lock().unwrap()[i] = true;
     }
     *sh.active.lock().unwrap() -= 1;
     sh.report(true);
@@ -274,9 +282,12 @@ fn start_with_ttl(
     let (tx, rx) = channel();
     let stop = Arc::new(AtomicBool::new(false));
     let n = files.len();
+    let file_names: Vec<String> = files.iter().map(|f| f.1.clone()).collect();
+    let total_bytes: u64 = files.iter().map(|f| f.2).sum();
     let sh = Arc::new(Shared {
         files,
         reached: Mutex::new(vec![0; n]),
+        done: Mutex::new(vec![false; n]),
         active: Mutex::new(0),
         tx: Mutex::new(tx),
         last: Mutex::new(Instant::now()),
@@ -321,7 +332,10 @@ fn start_with_ttl(
     Ok(Server {
         url: link,
         progress: rx,
+        file_names,
+        total_bytes,
         stop,
+        #[cfg(test)]
         addr,
     })
 }
