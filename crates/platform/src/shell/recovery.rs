@@ -3,6 +3,11 @@ use crate::process::{wait_for_exit, WaitOutcome};
 use std::{path::Path, time::Duration};
 
 pub fn wait_and_restore(pid: u32, marker: &Path) {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+    }
     if pid == 0 || !taskbar::read_marker(marker).is_some_and(|entry| entry.pid == pid) {
         return;
     }

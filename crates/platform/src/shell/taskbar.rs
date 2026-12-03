@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ABM_GETSTATE, ABM_GETTASKBARPOS, ABM_SETSTATE, APPBARDATA,
@@ -219,9 +222,81 @@ pub fn marker_exists(path: &Path) -> bool {
     path.exists()
 }
 
+fn monitor_rects() -> (Option<Rect>, Vec<Rect>) {
+    unsafe extern "system" fn each(hmon: HMONITOR, _hdc: HDC, _rc: *mut RECT, lp: LPARAM) -> BOOL {
+        let state = &mut *(lp.0 as *mut (Option<Rect>, Vec<Rect>));
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let r = Rect {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
+            };
+            if mi.dwFlags & 1 != 0 {
+                state.0 = Some(r);
+            } else {
+                state.1.push(r);
+            }
+        }
+        BOOL(1)
+    }
+    let mut state: (Option<Rect>, Vec<Rect>) = (None, Vec::new());
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(each),
+            LPARAM(&mut state as *mut _ as isize),
+        );
+    }
+    state
+}
+
+fn bottom_rect_on(mon: Rect, cur: Option<Rect>) -> Rect {
+    let h = cur.map(|r| (r.bottom - r.top).clamp(40, 120)).unwrap_or(48);
+    Rect {
+        left: mon.left,
+        top: mon.bottom - h,
+        right: mon.right,
+        bottom: mon.bottom,
+    }
+}
+
+fn record_placed(h: HWND, is_primary: bool) {
+    let Some(r) = rect_of(h).filter(|r| r.is_placed()) else {
+        return;
+    };
+    let mut guard = lock(&ACTIVE);
+    let Some(a) = guard.as_mut() else {
+        return;
+    };
+    if is_primary {
+        if a.marker.primary != Some(r) {
+            a.marker.primary = Some(r);
+            let _ = write_marker(&a.path, &a.marker);
+        }
+    } else {
+        let key = h.0 as isize;
+        if let Some((_, existing)) = a.marker.secondaries.iter_mut().find(|(k, _)| *k == key) {
+            if *existing != r {
+                *existing = r;
+                let _ = write_marker(&a.path, &a.marker);
+            }
+        } else {
+            a.marker.secondaries.push((key, r));
+            let _ = write_marker(&a.path, &a.marker);
+        }
+    }
+}
+
 pub fn restore_marker(m: &Marker) -> bool {
-    let Some(p) = primary() else { return false };
     HIDDEN.store(false, Ordering::Relaxed);
+    let Some(p) = primary() else { return false };
+    let (primary_mon, mut secondary_mons) = monitor_rects();
     abm_set_state(
         p,
         if m.abstate >= 0 {
@@ -230,11 +305,41 @@ pub fn restore_marker(m: &Marker) -> bool {
             ABS_ALWAYSONTOP
         },
     );
-    place_and_show(p, m.primary);
+    let p_cur = rect_of(p);
+    let p_target = m.primary.or_else(|| {
+        (!p_cur.is_some_and(|r| r.is_placed())).then(|| {
+            abm_taskbar_pos(p)
+                .filter(|r| r.is_placed())
+                .or_else(|| primary_mon.map(|mon| bottom_rect_on(mon, p_cur)))
+        })?
+    });
+    place_and_show(p, p_target);
     let mut ok =
         unsafe { IsWindowVisible(p).as_bool() } && rect_of(p).is_some_and(|r| r.is_placed());
-    for s in secondaries() {
-        place_and_show(s, m.secondary_rect(s.0 as isize));
+
+    let secs = secondaries();
+    let mut used_saved = vec![false; m.secondaries.len()];
+    for (idx, &(k, _)) in m.secondaries.iter().enumerate() {
+        if secs.iter().any(|s| s.0 as isize == k) {
+            used_saved[idx] = true;
+        }
+    }
+    for s in secs {
+        let s_cur = rect_of(s);
+        let target = m.secondary_rect(s.0 as isize).or_else(|| {
+            if s_cur.is_some_and(|r| r.is_placed()) {
+                None
+            } else if let Some(pos) = used_saved.iter().position(|u| !*u) {
+                used_saved[pos] = true;
+                Some(m.secondaries[pos].1)
+            } else if !secondary_mons.is_empty() {
+                let mon = secondary_mons.remove(0);
+                Some(bottom_rect_on(mon, s_cur))
+            } else {
+                primary_mon.map(|mon| bottom_rect_on(mon, s_cur))
+            }
+        });
+        place_and_show(s, target);
         ok &= unsafe { IsWindowVisible(s).as_bool() } && rect_of(s).is_some_and(|r| r.is_placed());
     }
     ok
@@ -308,8 +413,8 @@ pub fn hide(marker_path: &Path, guard_exe: &Path) -> Result<(), String> {
 pub fn restore() -> bool {
     let active = lock(&ACTIVE).take();
     remove_enforcer();
+    HIDDEN.store(false, Ordering::Relaxed);
     let Some(a) = active else {
-        HIDDEN.store(false, Ordering::Relaxed);
         return true;
     };
     let ok = restore_marker(&a.marker);
@@ -327,10 +432,12 @@ pub fn reassert() {
         return;
     }
     if let Some(p) = primary() {
+        record_placed(p, true);
         abm_set_state(p, ABS_AUTOHIDE);
         park(p);
     }
     for s in secondaries() {
+        record_placed(s, false);
         park(s);
     }
     install_enforcer();
@@ -350,6 +457,7 @@ unsafe extern "system" fn enforcer(
     }
     let c = class_of(hwnd);
     if (c == PRIMARY_CLASS || c == SECONDARY_CLASS) && !is_parked(hwnd) {
+        record_placed(hwnd, c == PRIMARY_CLASS);
         park(hwnd);
     }
 }
