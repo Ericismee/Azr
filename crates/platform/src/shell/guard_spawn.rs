@@ -1,9 +1,9 @@
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::Mutex;
 
-static STARTED: Mutex<bool> = Mutex::new(false);
+static GUARD: Mutex<Option<Child>> = Mutex::new(None);
 
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -11,11 +11,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 pub fn spawn_once(guard_exe: &Path, parent_pid: u32, marker: &Path) -> std::io::Result<()> {
-    let mut started = STARTED
+    let mut slot = GUARD
         .lock()
         .map_err(|_| std::io::Error::other("lock poisoned"))?;
-    if *started {
-        return Ok(());
+    if let Some(child) = slot.as_mut() {
+        if matches!(child.try_wait(), Ok(None)) {
+            return Ok(());
+        }
+        *slot = None;
     }
     let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
     let embedded = !guard_exe.is_file();
@@ -35,7 +38,7 @@ pub fn spawn_once(guard_exe: &Path, parent_pid: u32, marker: &Path) -> std::io::
             .creation_flags(flags)
             .spawn()
     };
-    run(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| run(base))?;
-    *started = true;
+    let child = run(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| run(base))?;
+    *slot = Some(child);
     Ok(())
 }

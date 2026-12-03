@@ -1517,6 +1517,11 @@ impl Mgr {
     }
 
     fn drop_at(&mut self, i: usize) {
+        if i >= self.list.len() {
+            FLOAT.store(false, Ordering::Relaxed);
+            self.hide_slot();
+            return;
+        }
         let w = &self.list[i];
         let size = (w.size.0 as i32, w.size.1 as i32);
         let from = w.pos;
@@ -1619,15 +1624,21 @@ impl Mgr {
     }
 
     fn remove(&mut self, i: usize) {
-        if i >= self.list.len() {
+        let Some(target) = self.list.get(i).map(|w| w.popup.hwnd) else {
+            return;
+        };
+        if self.pending_remove == Some(target) {
             return;
         }
         if self.pending_remove.is_some() {
             self.finish_remove();
         }
+        let Some(i) = self.index_of(target) else {
+            return;
+        };
         let c = self.center(i);
         let _ = motion::pop_out(&self.comp, self.list[i].popup.root(), c, 0.4, 180);
-        self.pending_remove = Some(self.list[i].popup.hwnd);
+        self.pending_remove = Some(target);
         unsafe {
             SetTimer(Some(self.ctl), T_REMOVE, 190, None);
         }
@@ -1642,6 +1653,18 @@ impl Mgr {
         };
         if let Some(i) = self.list.iter().position(|w| w.popup.hwnd == h) {
             let w = self.list.remove(i);
+            if self.drag.as_ref().is_some_and(|d| d.idx == i) {
+                self.drag = None;
+                FLOAT.store(false, Ordering::Relaxed);
+                self.hide_slot();
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                }
+            } else if let Some(d) = self.drag.as_mut() {
+                if d.idx > i {
+                    d.idx -= 1;
+                }
+            }
             unsafe {
                 let _ = DestroyWindow(w.popup.hwnd);
             }

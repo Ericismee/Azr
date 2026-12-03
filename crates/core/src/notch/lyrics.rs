@@ -37,7 +37,9 @@ fn stamp(tag: &str) -> Option<i64> {
     } else {
         frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32)
     };
-    Some(min * 60_000 + sec * 1000 + ms)
+    min.checked_mul(60_000)?
+        .checked_add(sec.checked_mul(1000)?)?
+        .checked_add(ms)
 }
 
 fn strip_word_stamps(s: &str) -> String {
@@ -100,7 +102,7 @@ pub fn parse(src: &str) -> Lyrics {
     }
     if !timed.is_empty() {
         for l in &mut timed {
-            l.at_ms = (l.at_ms - offset).max(0);
+            l.at_ms = l.at_ms.saturating_sub(offset).max(0);
         }
         timed.sort_by_key(|l| l.at_ms);
         return Lyrics {
@@ -249,5 +251,14 @@ mod tests {
         assert_eq!(l.current(5000), None);
         assert_eq!(l.next_change_ms(0), None);
         assert!(parse("[ar:x]\n[ti:y]\n").is_empty());
+    }
+
+    #[test]
+    fn extreme_timestamps_and_offsets_do_not_overflow() {
+        let l =
+            parse("[9999999999999999:00.00]Too big\n[offset:-9223372036854775808]\n[00:05.00]Ok");
+        assert!(l.synced);
+        assert_eq!(l.lines.len(), 1);
+        assert_eq!(l.lines[0].text, "Ok");
     }
 }

@@ -50,8 +50,8 @@ const WM_MEDIA: u32 = WM_APP + 10;
 const WM_BANDS: u32 = WM_APP + 11;
 const WM_LYRICS: u32 = WM_APP + 18;
 const WM_DND: u32 = WM_APP + 19;
-const WM_AFTERDROP: u32 = WM_APP + 20;
-const WM_DOWNLOAD: u32 = WM_APP + 21;
+const WM_AFTERDROP: u32 = WM_APP + 25;
+const WM_DOWNLOAD: u32 = WM_APP + 26;
 const WM_AGENDA: u32 = WM_APP + 23;
 const WM_SEND: u32 = WM_APP + 24;
 
@@ -94,6 +94,13 @@ const SHADOW_PAD: f32 = 36.0;
 
 static NOTCH_HWND: AtomicIsize = AtomicIsize::new(0);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static DEFERRED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const DEF_MEDIA: u32 = 1 << 0;
+const DEF_BANDS: u32 = 1 << 1;
+const DEF_LYRICS: u32 = 1 << 2;
+const DEF_DOWNLOAD: u32 = 1 << 3;
+const DEF_AGENDA: u32 = 1 << 4;
+const DEF_SEND: u32 = 1 << 5;
 
 pub struct Options {
     pub glass: Option<Tier>,
@@ -156,9 +163,40 @@ fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Notch) -> R) -> Option<R> {
     if p.is_null() || BUSY.swap(true, Ordering::Acquire) {
         return None;
     }
-    let r = f(unsafe { &mut *p });
+    let n = unsafe { &mut *p };
+    let r = f(n);
+    loop {
+        let bits = DEFERRED.swap(0, Ordering::AcqRel);
+        if bits == 0 {
+            break;
+        }
+        if bits & DEF_MEDIA != 0 {
+            n.on_media();
+        }
+        if bits & DEF_BANDS != 0 {
+            n.on_bands();
+        }
+        if bits & DEF_LYRICS != 0 {
+            n.on_lyrics();
+        }
+        if bits & DEF_DOWNLOAD != 0 {
+            n.on_download();
+        }
+        if bits & DEF_AGENDA != 0 {
+            n.on_agenda();
+        }
+        if bits & DEF_SEND != 0 {
+            n.on_send();
+        }
+    }
     BUSY.store(false, Ordering::Release);
     Some(r)
+}
+
+fn with_or_defer(hwnd: HWND, bit: u32, f: impl FnOnce(&mut Notch)) {
+    if with(hwnd, f).is_none() {
+        DEFERRED.fetch_or(bit, Ordering::Release);
+    }
 }
 
 fn timer(hwnd: HWND, id: usize, ms: u32) {
@@ -270,6 +308,8 @@ pub struct Notch {
     lyr_key: String,
     lyr_track: String,
     lyr_idx: Option<usize>,
+    lyr_had_dur: bool,
+    lyr_online: bool,
 
     shelf: azr_core::notch::shelf::Shelf,
     shelf_icons: std::collections::HashMap<String, CompositionDrawingSurface>,
@@ -429,6 +469,8 @@ impl Notch {
                 lyr_key: String::new(),
                 lyr_track: String::new(),
                 lyr_idx: None,
+                lyr_had_dur: false,
+                lyr_online: crate::prefs::get().lyrics_online,
                 shelf: azr_core::notch::shelf::Shelf::new(24),
                 shelf_icons: std::collections::HashMap::new(),
                 dnd: std::rc::Rc::new(std::cell::RefCell::new(Vec::new())),
@@ -505,7 +547,7 @@ impl Notch {
     }
 
     fn x0(&self) -> f32 {
-        ((self.win.0 as f32 - self.size.w) / 2.0).floor()
+        ((self.win.0 as f32 - self.size.w) / 2.0).floor().max(0.0)
     }
 
     fn live(&self) -> Live {
@@ -543,19 +585,8 @@ impl Notch {
                         .surface_from_bgra(px as u32, px as u32, &bmp)
                         .ok()
                 });
-                let names = paths
-                    .iter()
-                    .filter_map(|p| {
-                        std::path::Path::new(p)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                    })
-                    .collect();
-                let total = paths
-                    .iter()
-                    .filter_map(|p| std::fs::metadata(p).ok())
-                    .map(|m| m.len())
-                    .sum();
+                let names = server.file_names.clone();
+                let total = server.total_bytes;
                 self.send = Some(SendSess {
                     server,
                     qr,
@@ -617,7 +648,7 @@ impl Notch {
             changed = true;
         }
         let n = s.names.len();
-        if s.prog.files_done >= n && !s.prog.active && s.done_at.is_none() && s.prog.sent > 0 {
+        if n > 0 && s.prog.files_done >= n && !s.prog.active && s.done_at.is_none() {
             s.done_at = Some(Instant::now());
             log::line("kirim", &format!("{n} berkas terkirim"));
             timer(
@@ -932,11 +963,13 @@ impl Notch {
         let (px0, pw, ph) = (self.x0(), self.size.w, self.size.h);
         let mut z = state::size(self.look, self.dpi);
         z.radius *= crate::prefs::round(crate::prefs::Role::Notch);
-        z.w = z.w.round();
+        z.w = z.w.round().min(self.win.0 as f32);
         z.h = z.h.round();
         let gap = island_gap(self.dpi);
         if gap > 0.0 {
             z.radius = (z.h / 2.0).min(36.0 * self.dpi);
+        } else {
+            z.radius = z.radius.min(z.h / 2.0);
         }
         ISLAND_GAP.store(gap.to_bits(), std::sync::atomic::Ordering::Relaxed);
         self.body.set_island(gap, self.shown);
@@ -1268,7 +1301,8 @@ impl Notch {
             } else {
                 String::new()
             };
-            if track != self.lyr_track {
+            let got_dur = self.has_media && self.dur_ms > 0 && !self.lyr_had_dur;
+            if track != self.lyr_track || got_dur {
                 self.lyr_track = track;
                 self.request_lyrics();
             }
@@ -1284,18 +1318,22 @@ impl Notch {
         if !self.has_media {
             self.lyr_state = LyrState::Idle;
             self.lyr_key.clear();
+            self.lyr_had_dur = false;
             return;
         }
         let (title, artist) = azr_core::notch::lrclib::clean(&self.title, &self.artist);
+        self.lyr_had_dur = self.dur_ms > 0;
         let track = azr_core::notch::lrclib::Track {
             title,
             artist,
             album: self.album.clone(),
-            duration_s: (self.dur_ms > 0).then(|| ((self.dur_ms + 500) / 1000) as u32),
+            duration_s: (self.dur_ms > 0 && self.dur_ms < 86_400_000)
+                .then(|| ((self.dur_ms + 500) / 1000) as u32),
         };
         self.lyr_key = azr_core::notch::lrclib::cache_key(&track);
         self.lyr_state = LyrState::Loading;
         let online = crate::prefs::get().lyrics_online;
+        self.lyr_online = online;
         let _ = self
             .lyr_worker
             .requests
@@ -1434,8 +1472,10 @@ impl Notch {
                     };
                     if sent.is_err() {
                         pending.store(false, Ordering::Release);
+                        return false;
                     }
                 }
+                true
             }));
         } else if !want && self.loopback.is_some() {
             self.loopback = None;
@@ -1444,12 +1484,19 @@ impl Notch {
 
     fn on_bands(&mut self) {
         self.bands_pending.store(false, Ordering::Release);
+        let Some(b) = self.loopback.as_ref().map(|lb| lb.latest()) else {
+            return;
+        };
         if self.overlap.fullscreen {
             return;
         }
-        let b = loopback::latest();
         for (i, bar) in self.live_vis.bars.iter().enumerate() {
-            let v = b.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            let raw = b.get(i).copied().unwrap_or(0.0);
+            let v = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let _ = bar.SetScale(Vector3 {
                 X: 1.0,
                 Y: 0.25 + 0.75 * v,
@@ -1523,6 +1570,16 @@ impl Notch {
         true
     }
 
+    fn cancel_seek(&mut self) {
+        if self.seek_drag.take().is_some() {
+            self.update_progress();
+            self.sync_progress();
+            if !self.tracking && matches!(self.mode, Mode::Open(_)) {
+                timer(self.hwnd, T_LEAVE, motion::LEAVE_GRACE_MS);
+            }
+        }
+    }
+
     fn load_shelf_icons(&mut self) {
         let px = (40.0 * self.dpi).round() as i32;
         for it in self.shelf.items().iter().take(8) {
@@ -1556,7 +1613,7 @@ impl Notch {
         );
         let (cx, cy) = (
             sx - (self.origin.0 + (self.screen_w - self.win.0) / 2) as f32,
-            sy - self.origin.1 as f32,
+            sy - self.origin.1 as f32 - island_gap(self.dpi),
         );
         match kind {
             drop::ENTER => {
@@ -1632,7 +1689,7 @@ impl Notch {
                 &self.paint.gfx,
                 items,
                 wx + x as i32,
-                self.origin.1 + y as i32,
+                self.origin.1 + (y + island_gap(self.dpi)).round() as i32,
             );
         }
     }
@@ -1775,7 +1832,7 @@ impl Notch {
             }
             let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.hwnd, &mut pt);
         }
-        self.on_media_button(pt.x as f32, pt.y as f32)
+        self.on_media_button(pt.x as f32, pt.y as f32 - island_gap(self.dpi))
     }
 
     fn on_click(&mut self, x: f32, y: f32) {
@@ -1948,11 +2005,15 @@ impl Notch {
                 if let Some(sh) = &self.shadow {
                     sh.set_visible(false);
                 }
+                self.sync_visualizer();
+                self.sync_progress();
             }
             return;
         }
         if hide && self.shown {
             self.shown = false;
+            self.sync_visualizer();
+            self.sync_progress();
             let y = -(self.size.h + self.body.top_over + 8.0 * self.dpi);
             self.body.stage_y(y, 0.95, 90);
             if let Some(sh) = &self.shadow {
@@ -1962,6 +2023,8 @@ impl Notch {
             log::line("notch", "sembunyi");
         } else if !hide && !self.shown {
             self.shown = true;
+            self.sync_visualizer();
+            self.sync_progress();
             kill(self.hwnd, T_HIDEWIN);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -2034,6 +2097,11 @@ impl Notch {
         }
         self.update_visibility();
         self.sync_download_watch();
+        if s.lyrics_online && !self.lyr_online && self.has_media {
+            self.request_lyrics();
+        } else {
+            self.lyr_online = s.lyrics_online;
+        }
         self.first = true;
         self.refresh();
         log::line(
@@ -2293,27 +2361,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             LRESULT(0)
         }
         WM_MEDIA => {
-            with(hwnd, |d| d.on_media());
+            with_or_defer(hwnd, DEF_MEDIA, |d| d.on_media());
             LRESULT(0)
         }
         WM_BANDS => {
-            with(hwnd, |d| d.on_bands());
+            with_or_defer(hwnd, DEF_BANDS, |d| d.on_bands());
             LRESULT(0)
         }
         WM_LYRICS => {
-            with(hwnd, |d| d.on_lyrics());
+            with_or_defer(hwnd, DEF_LYRICS, |d| d.on_lyrics());
             LRESULT(0)
         }
         WM_DOWNLOAD => {
-            with(hwnd, |d| d.on_download());
+            with_or_defer(hwnd, DEF_DOWNLOAD, |d| d.on_download());
             LRESULT(0)
         }
         WM_AGENDA => {
-            with(hwnd, |d| d.on_agenda());
+            with_or_defer(hwnd, DEF_AGENDA, |d| d.on_agenda());
             LRESULT(0)
         }
         WM_SEND => {
-            with(hwnd, |d| d.on_send());
+            with_or_defer(hwnd, DEF_SEND, |d| d.on_send());
             LRESULT(0)
         }
         WM_DND => {
@@ -2357,6 +2425,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return LRESULT(0);
             }
             with(hwnd, |d| d.on_click(x, y));
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with(hwnd, |d| d.cancel_seek());
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -2438,6 +2510,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             NOTCH_HWND.store(0, Ordering::Relaxed);
+            crate::services::register_island(HWND::default());
+            crate::prefs::unlisten(hwnd);
+            unsafe {
+                let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
+                let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Notch;
+                if !p.is_null() && !BUSY.load(Ordering::Acquire) {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(p));
+                }
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

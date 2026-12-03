@@ -399,22 +399,26 @@ thread_local! {
 pub fn open(comp: &Compositor) {
     let existing = WIN.with(|w| w.borrow().as_ref().map(|b| b.popup.hwnd));
     if let Some(h) = existing {
-        unsafe {
-            let _ = SetWindowPos(
-                h,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
+        if unsafe { IsWindow(Some(h)).as_bool() } {
+            unsafe {
+                let _ = SetWindowPos(
+                    h,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if IsIconic(h).as_bool() {
+                    let _ = ShowWindow(h, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(h);
             }
-            let _ = SetForegroundWindow(h);
+            return;
         }
-        return;
+        let stale = WIN.with(|w| w.borrow_mut().take());
+        drop(stale);
     }
     match create(comp) {
         Ok(()) => log::line("settings", "dibuka"),
@@ -3655,7 +3659,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             });
             LRESULT(0)
         }
-        WM_CLOSE_SELF => {
+        WM_CLOSE_SELF | WM_CLOSE => {
             crate::shortcuts::end_capture(hwnd);
             prefs::unlisten(hwnd);
             let win = WIN.with(|s| s.borrow_mut().take());
@@ -3663,6 +3667,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = DestroyWindow(hwnd);
             azr_platform::sys::trim_later(5000);
             log::line("settings", "ditutup");
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            crate::shortcuts::end_capture(hwnd);
+            prefs::unlisten(hwnd);
+            let stale = WIN.with(|s| {
+                let mut b = s.borrow_mut();
+                if b.as_ref().is_some_and(|w| w.popup.hwnd == hwnd) {
+                    b.take()
+                } else {
+                    None
+                }
+            });
+            drop(stale);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

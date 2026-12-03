@@ -235,12 +235,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                crate::stage::shutdown();
+                crate::fx::restore_all();
+                azr_platform::shell::appbar::release();
                 taskbar::restore();
             }
             LRESULT(0)
         }
         WM_DESTROY => {
             MAIN_WINDOW.store(0, Ordering::Relaxed);
+            crate::stage::shutdown();
             crate::fx::restore_all();
             taskbar::restore();
             remove_tray(hwnd);
