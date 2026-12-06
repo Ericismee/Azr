@@ -38,6 +38,8 @@ pub enum Sym {
     Folder,
     File,
     BatterySaver,
+    Bolt,
+    Plug,
     Wifi1,
     Wifi2,
     ChevronRight,
@@ -390,6 +392,25 @@ fn shape(sym: Sym, p: P) -> bool {
                 || line(p, (0.36, 0.52), (0.65, 0.52), 0.064) <= 0.0
                 || line(p, (0.36, 0.67), (0.59, 0.67), 0.064) <= 0.0
         }
+        Sym::Bolt => {
+            poly(
+                p,
+                &[
+                    (0.60, 0.04),
+                    (0.16, 0.58),
+                    (0.45, 0.58),
+                    (0.36, 0.96),
+                    (0.84, 0.40),
+                    (0.55, 0.40),
+                ],
+            ) <= 0.0
+        }
+        Sym::Plug => {
+            line(p, (0.34, 0.14), (0.34, 0.38), 0.11) <= 0.0
+                || line(p, (0.66, 0.14), (0.66, 0.38), 0.11) <= 0.0
+                || rrect(p, (0.50, 0.49), (0.29, 0.17), 0.09) <= 0.0
+                || line(p, (0.50, 0.60), (0.50, 0.88), 0.13) <= 0.0
+        }
         Sym::BatterySaver => {
             let case = rrect(p, (0.45, 0.50), (0.365, 0.245), 0.10).abs() <= 0.038;
             let terminal = line(p, (0.91, 0.42), (0.91, 0.58), 0.076) <= 0.0;
@@ -554,6 +575,8 @@ mod tests {
             Sym::Folder,
             Sym::File,
             Sym::BatterySaver,
+            Sym::Bolt,
+            Sym::Plug,
             Sym::Wifi1,
             Sym::Wifi2,
             Sym::ChevronRight,

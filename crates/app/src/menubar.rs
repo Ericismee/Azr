@@ -29,6 +29,7 @@ const WM_INPUT_UTILITY: u32 = WM_APP + 79;
 const WM_INPUT_SWITCH: u32 = WM_APP + 78;
 const T_CLOCK: usize = 1;
 const T_STATUS: usize = 2;
+const T_POWER: usize = 15;
 const T_APP: usize = 3;
 const T_FS: usize = 4;
 const T_SIG: usize = 5;
@@ -98,6 +99,7 @@ struct Bar {
     tray_list: Vec<azr_platform::tray::TrayApp>,
     tray_icons: HashMap<String, Option<Bitmap>>,
     tray_context: Option<usize>,
+    battery: Option<sys::BatteryStatus>,
     input_mode: Option<char>,
     input_labels: Vec<(Option<char>, ContainerVisual)>,
     input_seen: Option<std::time::Instant>,
@@ -347,6 +349,7 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
             None,
         );
         SetTimer(Some(popup.hwnd), T_STATUS, 60_000, None);
+        SetTimer(Some(popup.hwnd), T_POWER, 2_000, None);
         SetTimer(Some(popup.hwnd), T_SIG, 4_000, None);
         SetTimer(Some(popup.hwnd), T_INPUT, 700, None);
     }
@@ -419,6 +422,7 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
         tray_list: vec![],
         tray_icons: HashMap::new(),
         tray_context: None,
+        battery: sys::battery_status(),
         input_mode: None,
         input_labels: Vec::new(),
         input_seen: None,
@@ -778,7 +782,7 @@ impl Bar {
                 width: 31.0 * d,
             });
         }
-        if let Some((pct, _)) = sys::battery() {
+        if let Some(sys::BatteryStatus { percent: pct, .. }) = self.battery {
             let extra = if prefs::get().battery_pct == 2 {
                 self.small_w(&format!("{pct}%"), 12.0, BAR_W) + 5.0 * d
             } else {
@@ -786,7 +790,7 @@ impl Bar {
             };
             right.push(LItem {
                 id: BATT,
-                width: 40.0 * d + extra,
+                width: 44.0 * d + extra,
             });
         }
         if prefs::get().menubar_tray {
@@ -939,8 +943,18 @@ impl Bar {
     }
 
     fn draw_sym(&mut self, sym: azr_core::symbols::Sym, cx: f32, size: f32, op: f32) {
+        self.draw_colored_sym(sym, cx, size, op, self.fg());
+    }
+
+    fn draw_colored_sym(
+        &mut self,
+        sym: azr_core::symbols::Sym,
+        cx: f32,
+        size: f32,
+        op: f32,
+        rgb: [u8; 3],
+    ) {
         let n = (size * 1.25 * self.dpi).round().max(8.0) as u32;
-        let rgb = self.fg();
         let key = format!("sym|{sym:?}|{n}|{rgb:?}");
         let (surf, w, h) = match self.cache.get(&key).cloned() {
             Some(v) => v,
@@ -1168,7 +1182,14 @@ impl Bar {
     }
 
     fn draw_battery(&mut self, x: f32, w: f32) {
-        let Some((pct, charging)) = sys::battery() else {
+        use azr_core::symbols::Sym;
+        use sys::BatteryPower;
+        let Some(sys::BatteryStatus {
+            percent: pct,
+            power,
+            saver,
+        }) = self.battery
+        else {
             return;
         };
         let d = self.dpi;
@@ -1180,8 +1201,19 @@ impl Bar {
         } else {
             ((25.0 * d).round() as u32, (12.0 * d).round() as u32)
         };
-        let fill = if charging {
-            [52, 199, 89]
+        let green = if self.dark_text {
+            [20, 133, 63]
+        } else {
+            [75, 225, 118]
+        };
+        let fill = if saver {
+            if self.dark_text {
+                [170, 109, 0]
+            } else {
+                [255, 196, 54]
+            }
+        } else if matches!(power, BatteryPower::Charging | BatteryPower::Full) {
+            green
         } else if pct <= 10 {
             [255, 69, 58]
         } else {
@@ -1216,10 +1248,22 @@ impl Bar {
         } else {
             0.0
         };
-        let bx = (x + text_w + (w - text_w - sw as f32) / 2.0).round();
+        let marker_w = 11.0 * d;
+        let bx = (x + text_w + (w - text_w - sw as f32 - marker_w) / 2.0).round();
         let by = ((self.h as f32 - sh as f32) / 2.0).round();
         let layer = self.layer.clone();
         self.sprite(&layer, &surf, bx, by, sw as f32, sh as f32, 1.0);
+        let mark = match power {
+            BatteryPower::Charging => Some((Sym::Bolt, green)),
+            BatteryPower::Full => Some((Sym::Check, green)),
+            BatteryPower::PluggedIn => Some((Sym::Plug, rgb)),
+            BatteryPower::Unplugged => None,
+        };
+        if let Some((sym, color)) = mark {
+            if !self.shadow {
+                self.draw_colored_sym(sym, bx + sw as f32 + marker_w / 2.0, 9.0, 1.0, color);
+            }
+        }
         let cy = self.h as f32 / 2.0;
         match mode {
             2 => {
@@ -2439,6 +2483,17 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     b.relayout();
                 }
                 b.render();
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_POWER => {
+            let current = sys::battery_status();
+            with_bar(|b| {
+                if current != b.battery {
+                    b.battery = current;
+                    b.relayout();
+                    b.render();
+                }
             });
             LRESULT(0)
         }

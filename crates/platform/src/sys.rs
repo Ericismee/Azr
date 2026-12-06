@@ -94,6 +94,45 @@ pub fn conditions() -> Conditions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatteryPower {
+    Unplugged,
+    Charging,
+    Full,
+    PluggedIn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatteryStatus {
+    pub percent: u8,
+    pub power: BatteryPower,
+    pub saver: bool,
+}
+
+fn battery_reading(ps: &SYSTEM_POWER_STATUS, energy_saver: Option<bool>) -> Option<BatteryStatus> {
+    let percent = ps.BatteryLifePercent;
+    if ps.BatteryFlag & 128 != 0 || percent > 100 {
+        return None;
+    }
+    let power = match (ps.ACLineStatus, ps.BatteryFlag & 8 != 0, percent) {
+        (1, _, 100) => BatteryPower::Full,
+        (_, true, _) => BatteryPower::Charging,
+        (1, false, _) => BatteryPower::PluggedIn,
+        _ => BatteryPower::Unplugged,
+    };
+    Some(BatteryStatus {
+        percent,
+        power,
+        saver: energy_saver.unwrap_or(ps.SystemStatusFlag & 1 != 0),
+    })
+}
+
+pub fn battery_status() -> Option<BatteryStatus> {
+    let mut ps = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut ps).ok()? };
+    battery_reading(&ps, energy_saver_status())
+}
+
 pub fn battery() -> Option<(u8, bool)> {
     let mut ps = SYSTEM_POWER_STATUS::default();
     unsafe { GetSystemPowerStatus(&mut ps).ok()? };
@@ -252,4 +291,31 @@ pub fn trim_later(ms: u64) {
                 trim_memory();
             }
         });
+}
+
+#[cfg(test)]
+mod battery_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_charging_full_idle_and_unplugged() {
+        let state = |percent, flags, ac| {
+            battery_reading(
+                &SYSTEM_POWER_STATUS {
+                    BatteryFlag: flags,
+                    BatteryLifePercent: percent,
+                    ACLineStatus: ac,
+                    SystemStatusFlag: 1,
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        assert_eq!(state(67, 8, 1).unwrap().power, BatteryPower::Charging);
+        assert_eq!(state(100, 8, 1).unwrap().power, BatteryPower::Full);
+        assert_eq!(state(80, 0, 1).unwrap().power, BatteryPower::PluggedIn);
+        assert_eq!(state(100, 0, 0).unwrap().power, BatteryPower::Unplugged);
+        assert!(state(71, 0, 0).unwrap().saver);
+        assert!(state(255, 128, 0).is_none());
+    }
 }

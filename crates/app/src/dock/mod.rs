@@ -89,6 +89,7 @@ const CMD_TRASH_OPEN: usize = 9;
 const CMD_TRASH_EMPTY: usize = 10;
 const CMD_STACK_FOLDER: usize = 11;
 const CMD_FORGET: usize = 12;
+const CMD_FORCE_QUIT: usize = 13;
 const CMD_STACK: usize = 100;
 const CMD_RECENT_DOCS: usize = 200;
 const RECENTS_KEEP: usize = 8;
@@ -1980,6 +1981,12 @@ impl Dock {
                     crate::prefs::tr("Close"),
                     true,
                 ));
+                if azr_platform::process::force_quit_supported_image(&it.path) {
+                    items.push(
+                        menu::Item::action(CMD_FORCE_QUIT, crate::prefs::tr("Force Quit"), true)
+                            .with_sym(Some(azr_core::symbols::Sym::XCircle)),
+                    );
+                }
             }
         }
         if info.special == Some(DOWNLOADS_KEY) {
@@ -2407,6 +2414,35 @@ impl Dock {
                 if let Some(it) = &info.item {
                     for h in &it.hwnds {
                         focus::request_close(*h);
+                    }
+                }
+            }
+            CMD_FORCE_QUIT => {
+                if let Some(it) = info.item {
+                    let windows: Vec<_> = self
+                        .items
+                        .iter()
+                        .find(|current| current.key == it.key)
+                        .into_iter()
+                        .flat_map(|current| current.hwnds.iter().copied())
+                        .filter(|hwnd| it.hwnds.contains(hwnd))
+                        .collect();
+                    if !windows.is_empty() {
+                        let message = HSTRING::from(crate::prefs::tr(
+                            "Windows could not force quit this app.",
+                        ));
+                        std::thread::spawn(move || {
+                            if azr_platform::process::force_quit_windows(&windows, &it.path) == 0 {
+                                unsafe {
+                                    let _ = MessageBoxW(
+                                        None,
+                                        &message,
+                                        w!("Azr"),
+                                        MB_OK | MB_ICONWARNING,
+                                    );
+                                }
+                            }
+                        });
                     }
                 }
             }
