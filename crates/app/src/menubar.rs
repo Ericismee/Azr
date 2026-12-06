@@ -1331,36 +1331,7 @@ impl Bar {
     fn draw_input_language(&mut self, x: f32, width: f32) {
         let (bx, by, bw, bh) = input_badge_bounds(x, width, self.h as f32, self.dpi);
         if !self.shadow {
-            let [r, g, b] = self.fg();
-            self.rect(
-                &self.layer,
-                bx,
-                by,
-                bw,
-                bh,
-                bh / 2.0,
-                Color {
-                    A: 70,
-                    R: r,
-                    G: g,
-                    B: b,
-                },
-            );
-            let rim = self.dpi;
-            self.rect(
-                &self.layer,
-                bx + rim,
-                by + rim,
-                bw - 2.0 * rim,
-                bh - 2.0 * rim,
-                bh / 2.0 - rim,
-                Color {
-                    A: 213,
-                    R: if self.dark_text { 235 } else { 28 },
-                    G: if self.dark_text { 240 } else { 31 },
-                    B: if self.dark_text { 248 } else { 37 },
-                },
-            );
+            let _ = self.draw_input_badge(bx, by, bw, bh);
         }
         for (mode, label) in [(None, "·"), (Some('E'), "E"), (Some('V'), "V")] {
             if let Ok(layer) = self.comp.CreateContainerVisual() {
@@ -1388,6 +1359,49 @@ impl Bar {
                 }
             }
         }
+    }
+
+    fn draw_input_badge(&self, x: f32, y: f32, w: f32, h: f32) -> windows_core::Result<()> {
+        let look = prefs::look(prefs::Role::Themed);
+        let [alpha, r, g, b] = look.tint;
+        let light_tint = self.dark_text;
+        let fill = self.comp.CreateColorBrushWithColor(Color {
+            A: alpha / 2,
+            R: r,
+            G: g,
+            B: b,
+        })?;
+        let [r, g, b] = self.fg();
+        let stroke = self.comp.CreateColorBrushWithColor(Color {
+            A: (look.rim[0] / 2).clamp(24, if light_tint { 42 } else { 60 }),
+            R: r,
+            G: g,
+            B: b,
+        })?;
+        let line = self.dpi.round().max(1.0);
+        let radius = (h - line) / 2.0;
+        let geometry = self.comp.CreateRoundedRectangleGeometry()?;
+        geometry.SetOffset(Vector2 {
+            X: line / 2.0,
+            Y: line / 2.0,
+        })?;
+        geometry.SetSize(Vector2 {
+            X: w - line,
+            Y: h - line,
+        })?;
+        geometry.SetCornerRadius(Vector2 {
+            X: radius,
+            Y: radius,
+        })?;
+        let shape = self.comp.CreateSpriteShapeWithGeometry(&geometry)?;
+        shape.SetFillBrush(&fill)?;
+        shape.SetStrokeBrush(&stroke)?;
+        shape.SetStrokeThickness(line)?;
+        let visual = self.comp.CreateShapeVisual()?;
+        visual.SetSize(Vector2 { X: w, Y: h })?;
+        visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
+        visual.Shapes()?.Append(&shape)?;
+        self.layer.Children()?.InsertAtTop(&visual)
     }
 
     fn update_input_label(&self) {
