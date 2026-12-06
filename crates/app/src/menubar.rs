@@ -3,7 +3,7 @@ use crate::popup::Popup;
 use crate::{prefs, services};
 use azr_core::menubar::{self as lay, Gap, Item as LItem, Placed};
 use azr_platform::icons::Bitmap;
-use azr_platform::text::{measure, render, render_face, Style, ICON_FACE};
+use azr_platform::text::{measure, render, render_icon, Style};
 use azr_platform::wins::{enumerate, focus, tracker};
 use azr_platform::{keys, launch, log, radio, shell, sys, time};
 use azr_ui::gfx::Gfx;
@@ -25,11 +25,14 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const WM_APPCHG: u32 = WM_APP + 70;
 const WM_NOTCH: u32 = WM_APP + 71;
 const WM_TEST_NET: u32 = WM_APP + 75;
+const WM_INPUT_UTILITY: u32 = WM_APP + 79;
+const WM_INPUT_SWITCH: u32 = WM_APP + 78;
 const T_CLOCK: usize = 1;
 const T_STATUS: usize = 2;
 const T_APP: usize = 3;
 const T_FS: usize = 4;
 const T_SIG: usize = 5;
+const T_INPUT: usize = 7;
 const T_MENU_SWITCH: usize = 6;
 const BAR_W: i32 = 600;
 const APP_W: i32 = 800;
@@ -49,10 +52,11 @@ const BATT: u32 = 14;
 const STAGEI: u32 = 15;
 const DESKTOP: u32 = 16;
 const TRAY: u32 = 17;
+const INPUT_LANG: u32 = 18;
 const TRAY_CMD: usize = 90_000;
 const TRAY_CONTEXT: usize = 91_000;
 const TRAY_CONTEXT_OPEN: usize = 92_000;
-const TRAY_CONTEXT_QUIT: usize = 92_001;
+const TRAY_CONTEXT_CLOSE: usize = 92_001;
 const TRAY_CARD: Card = Card {
     radius: 10.0,
     pad: 4.0,
@@ -94,6 +98,14 @@ struct Bar {
     tray_list: Vec<azr_platform::tray::TrayApp>,
     tray_icons: HashMap<String, Option<Bitmap>>,
     tray_context: Option<usize>,
+    input_mode: Option<char>,
+    input_labels: Vec<(Option<char>, ContainerVisual)>,
+    input_seen: Option<std::time::Instant>,
+    input_toggle_pending: bool,
+    input_utility: Option<azr_platform::tray::TrayApp>,
+    input_reply:
+        Option<std::sync::mpsc::Receiver<Option<(azr_platform::tray::TrayApp, Option<char>)>>>,
+    input_switch_reply: Option<std::sync::mpsc::Receiver<Option<char>>>,
 }
 
 struct Ctl {
@@ -336,6 +348,7 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
         );
         SetTimer(Some(popup.hwnd), T_STATUS, 60_000, None);
         SetTimer(Some(popup.hwnd), T_SIG, 4_000, None);
+        SetTimer(Some(popup.hwnd), T_INPUT, 700, None);
     }
     let hw = popup.hwnd.0 as isize;
     let radios = radio::spawn(move || unsafe {
@@ -406,8 +419,16 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Bar>> {
         tray_list: vec![],
         tray_icons: HashMap::new(),
         tray_context: None,
+        input_mode: None,
+        input_labels: Vec::new(),
+        input_seen: None,
+        input_toggle_pending: false,
+        input_utility: None,
+        input_reply: None,
+        input_switch_reply: None,
     });
     bar.apply_bg();
+    bar.refresh_input_utility();
     Ok(bar)
 }
 
@@ -751,6 +772,12 @@ impl Bar {
                 width: icon_w,
             });
         }
+        if self.input_utility.is_some() {
+            right.push(LItem {
+                id: INPUT_LANG,
+                width: 31.0 * d,
+            });
+        }
         if let Some((pct, _)) = sys::battery() {
             let extra = if prefs::get().battery_pct == 2 {
                 self.small_w(&format!("{pct}%"), 12.0, BAR_W) + 5.0 * d
@@ -866,42 +893,49 @@ impl Bar {
     }
 
     fn draw_text(&mut self, text: &str, weight: i32, x: f32, w: f32, op: f32) {
-        let px = (13.0 * self.dpi).round() as i32;
-        let rgb = self.fg();
-        let key = format!("t|{px}|{weight}|{rgb:?}|{text}");
-        let hit = self.cache.get(&key).cloned();
-        let (surf, tw, th) = match hit {
-            Some(v) => v,
-            None => {
-                let style = Style { px, weight };
-                let (tw, th) = measure(text, &style);
-                let tw = tw + 2;
-                let Some(bmp) = render(text, &style, tw, th) else {
-                    return;
-                };
-                let data = recolor(&bmp, rgb);
-                let Ok(s) = self.gfx.surface_from_bgra(bmp.w, bmp.h, &data) else {
-                    return;
-                };
-                if self.cache.len() > 120 {
-                    self.cache.clear();
-                }
-                let v = (s, tw, th);
-                self.cache.insert(key, v.clone());
-                v
-            }
+        let Some((surf, tw, th)) = self.text_surface(text, weight, false) else {
+            return;
         };
-        let y = (self.h as f32 - th as f32) / 2.0;
-        let layer = self.layer.clone();
         self.sprite(
-            &layer,
+            &self.layer,
             &surf,
             x + (w - tw as f32) / 2.0,
-            y,
+            (self.h as f32 - th as f32) / 2.0,
             tw as f32,
             th as f32,
             op,
         );
+    }
+
+    fn text_surface(
+        &mut self,
+        text: &str,
+        weight: i32,
+        crop_ink: bool,
+    ) -> Option<(CompositionDrawingSurface, i32, i32)> {
+        let px = (13.0 * self.dpi).round() as i32;
+        let rgb = self.fg();
+        let key = format!("t|{px}|{weight}|{rgb:?}|{crop_ink}|{text}");
+        if let Some(v) = self.cache.get(&key) {
+            return Some(v.clone());
+        }
+
+        let style = Style { px, weight };
+        let (tw, th) = measure(text, &style);
+        let bmp = render(text, &style, tw + 2, th)?;
+        let data = recolor(&bmp, rgb);
+        let (data, w, h) = if crop_ink {
+            azr_core::symbols::crop_ink(&data, bmp.w, bmp.h)?
+        } else {
+            (data, bmp.w, bmp.h)
+        };
+        let surf = self.gfx.surface_from_bgra(w, h, &data).ok()?;
+        if self.cache.len() > 120 {
+            self.cache.clear();
+        }
+        let v = (surf, w as i32, h as i32);
+        self.cache.insert(key, v.clone());
+        Some(v)
     }
 
     fn draw_sym(&mut self, sym: azr_core::symbols::Sym, cx: f32, size: f32, op: f32) {
@@ -945,8 +979,7 @@ impl Bar {
             Some(v) => v,
             None => {
                 let b = (size * 1.6 * self.dpi).round() as i32;
-                let Some(bmp) = render_face(glyph, &Style { px, weight: 400 }, ICON_FACE, b, b)
-                else {
+                let Some(bmp) = render_icon(glyph, &Style { px, weight: 400 }, b, b) else {
                     return;
                 };
                 let (w, h) = (bmp.w as usize, bmp.h as usize);
@@ -1266,6 +1299,7 @@ impl Bar {
                 SEARCH => self.draw_glyph("\u{E721}", cx, 13.0, 0.95),
                 STAGEI => self.draw_glyph("\u{E8A0}", cx, 13.0, 0.95),
                 WIFI => self.draw_wifi(cx),
+                INPUT_LANG => self.draw_input_language(p.x, p.w),
                 BATT => {
                     if !self.shadow {
                         self.draw_battery(p.x, p.w)
@@ -1283,6 +1317,7 @@ impl Bar {
         if let Ok(k) = self.layer.Children() {
             let _ = k.RemoveAll();
         }
+        self.input_labels.clear();
         self.update_text_color();
         if !self.dark_text && !prefs::get().menubar_glass && !prefs::get().menubar_material {
             self.shadow = true;
@@ -1291,6 +1326,146 @@ impl Bar {
         }
         self.draw_items();
         self.update_capsule();
+    }
+
+    fn draw_input_language(&mut self, x: f32, width: f32) {
+        let (bx, by, bw, bh) = input_badge_bounds(x, width, self.h as f32, self.dpi);
+        if !self.shadow {
+            let [r, g, b] = self.fg();
+            self.rect(
+                &self.layer,
+                bx,
+                by,
+                bw,
+                bh,
+                bh / 2.0,
+                Color {
+                    A: 70,
+                    R: r,
+                    G: g,
+                    B: b,
+                },
+            );
+            let rim = self.dpi;
+            self.rect(
+                &self.layer,
+                bx + rim,
+                by + rim,
+                bw - 2.0 * rim,
+                bh - 2.0 * rim,
+                bh / 2.0 - rim,
+                Color {
+                    A: 213,
+                    R: if self.dark_text { 235 } else { 28 },
+                    G: if self.dark_text { 240 } else { 31 },
+                    B: if self.dark_text { 248 } else { 37 },
+                },
+            );
+        }
+        for (mode, label) in [(None, "·"), (Some('E'), "E"), (Some('V'), "V")] {
+            if let Ok(layer) = self.comp.CreateContainerVisual() {
+                let _ = layer.SetOpacity(if self.input_mode == mode { 1.0 } else { 0.0 });
+                // Center the visible glyph rather than the font's line box.
+                let Some((surf, w, h)) = self.text_surface(label, 700, true) else {
+                    continue;
+                };
+                self.sprite(
+                    &layer,
+                    &surf,
+                    (bx + (bw - w as f32) / 2.0).round(),
+                    (by + (bh - h as f32) / 2.0).round(),
+                    w as f32,
+                    h as f32,
+                    1.0,
+                );
+                if self
+                    .layer
+                    .Children()
+                    .and_then(|layers| layers.InsertAtTop(&layer))
+                    .is_ok()
+                {
+                    self.input_labels.push((mode, layer));
+                }
+            }
+        }
+    }
+
+    fn update_input_label(&self) {
+        for (mode, label) in &self.input_labels {
+            let _ = label.SetOpacity(if self.input_mode == *mode { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn refresh_input_utility(&mut self) {
+        if self.input_reply.is_some() || self.input_toggle_pending {
+            return;
+        }
+        let hwnd = self.popup.hwnd.0 as isize;
+        let (send, reply) = std::sync::mpsc::channel();
+        self.input_reply = Some(reply);
+        std::thread::spawn(move || unsafe {
+            let result = keys::input_utility().map(|app| {
+                let mode = keys::input_utility_mode(&app);
+                (app, mode)
+            });
+            if send.send(result).is_ok() {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_INPUT_UTILITY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn update_input_mode(&mut self, mode: Option<char>) -> bool {
+        let now = std::time::Instant::now();
+        if mode.is_some() {
+            self.input_seen = Some(now);
+        } else if self
+            .input_seen
+            .is_some_and(|seen| now.duration_since(seen).as_secs() < 2)
+        {
+            return false;
+        }
+        let changed = self.input_mode != mode;
+        self.input_mode = mode;
+        changed
+    }
+
+    fn switch_input(&mut self) {
+        if self.input_switch_reply.is_some() {
+            return;
+        }
+        let Some(app) = self.input_utility.clone() else {
+            return;
+        };
+        let before = self.input_mode;
+        let hwnd = self.popup.hwnd.0 as isize;
+        let (send, reply) = std::sync::mpsc::channel();
+        self.input_switch_reply = Some(reply);
+        self.input_toggle_pending = true;
+        std::thread::spawn(move || {
+            let mode = if azr_platform::tray::switch_evkey_mode(&app) {
+                (0..8).find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(75));
+                    keys::input_utility_mode(&app).filter(|&mode| Some(mode) != before)
+                })
+            } else {
+                None
+            };
+            if send.send(mode).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        WM_INPUT_SWITCH,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
     }
 
     fn rect_of(&self, id: u32) -> Option<(f32, f32)> {
@@ -1573,8 +1748,8 @@ impl Bar {
                 .find(|w| w.hwnd == hwnd)
                 .map(|w| (w.hwnd, window_pid(w.hwnd)));
         }
+        self.tray_context = None;
         if id == TRAY {
-            self.tray_context = None;
             self.tray_list = crate::trayapps::list();
             for app in &self.tray_list {
                 self.tray_icons
@@ -1620,6 +1795,7 @@ impl Bar {
             let _ = KillTimer(Some(self.popup.hwnd), T_MENU_SWITCH);
         }
         self.menu.hide();
+        self.tray_context = None;
         self.open = None;
         self.menu_target = None;
         self.update_capsule();
@@ -1844,7 +2020,6 @@ impl Bar {
         let Some(app) = self.tray_list.get(index) else {
             return;
         };
-        self.tray_context = Some(index);
         let app_name = compact_tray_label(&app.name);
         let icon = self.tray_icons.get(&app.path).cloned().flatten();
         let title = Item::heading(&app_name);
@@ -1858,8 +2033,12 @@ impl Bar {
             Item::separator(),
             Item::action(TRAY_CONTEXT_OPEN, &prefs::tr("Open"), true)
                 .with_sym(Some(azr_core::symbols::Sym::ChevronRight)),
-            Item::action(TRAY_CONTEXT_QUIT, &prefs::tr("Quit"), true)
-                .with_sym(Some(azr_core::symbols::Sym::XCircle)),
+            Item::action(
+                TRAY_CONTEXT_CLOSE,
+                &prefs::tr("Close"),
+                crate::trayapps::close_window(app).is_some(),
+            )
+            .with_sym(Some(azr_core::symbols::Sym::XCircle)),
         ];
         let mut point = windows::Win32::Foundation::POINT::default();
         unsafe {
@@ -1871,9 +2050,7 @@ impl Bar {
             .show_compact_below(&comp, gfx, items, point.x, point.y, TRAY_CARD)
             .is_ok()
         {
-            self.open = Some(TRAY);
-            self.update_capsule();
-            self.render();
+            self.tray_context = Some(index);
         }
     }
 
@@ -1904,6 +2081,12 @@ impl Bar {
                 }
             }
             BATT => launch::open("ms-settings:batterysaver"),
+            INPUT_LANG => {
+                if self.open.is_some() {
+                    self.close_menu();
+                }
+                self.switch_input();
+            }
             DESKTOP => crate::showdesktop::toggle(),
             CLOCK => keys::chord(&[keys::WIN, 0x4E]),
             _ => {}
@@ -1911,27 +2094,28 @@ impl Bar {
     }
 
     fn pick(&mut self, cmd: usize) {
-        let target = self.menu_target;
-        self.close_menu();
-        if (TRAY_CMD..TRAY_CMD + 256).contains(&cmd) {
-            if let Some(app) = self.tray_list.get(cmd - TRAY_CMD) {
-                crate::trayapps::open(app);
+        if (TRAY_CONTEXT..TRAY_CONTEXT + 256).contains(&cmd) {
+            if self.open == Some(TRAY) {
+                self.show_tray_context(cmd - TRAY_CONTEXT);
             }
             return;
         }
-        if (TRAY_CONTEXT..TRAY_CONTEXT + 256).contains(&cmd) {
-            self.show_tray_context(cmd - TRAY_CONTEXT);
+        let tray_context = self.tray_context;
+        let target = self.menu_target;
+        self.close_menu();
+        if matches!(cmd, TRAY_CONTEXT_OPEN | TRAY_CONTEXT_CLOSE) {
+            if let Some(app) = tray_context.and_then(|i| self.tray_list.get(i)) {
+                if cmd == TRAY_CONTEXT_OPEN {
+                    crate::trayapps::open(app);
+                } else if let Some(hwnd) = crate::trayapps::close_window(app) {
+                    focus::request_close(hwnd);
+                }
+            }
             return;
         }
-        if cmd == TRAY_CONTEXT_OPEN || cmd == TRAY_CONTEXT_QUIT {
-            if let Some(index) = self.tray_context.take() {
-                if let Some(app) = self.tray_list.get(index).cloned() {
-                    if cmd == TRAY_CONTEXT_OPEN {
-                        crate::trayapps::open(&app);
-                    } else {
-                        crate::trayapps::quit(&app);
-                    }
-                }
+        if (TRAY_CMD..TRAY_CMD + 256).contains(&cmd) {
+            if let Some(app) = self.tray_list.get(cmd - TRAY_CMD) {
+                crate::trayapps::open(app);
             }
             return;
         }
@@ -2079,6 +2263,12 @@ fn xy(lp: LPARAM) -> (f32, f32) {
     ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32)
 }
 
+fn input_badge_bounds(x: f32, slot: f32, bar: f32, dpi: f32) -> (f32, f32, f32, f32) {
+    let w = (24.0 * dpi).min(slot);
+    let h = (18.0 * dpi).min(bar);
+    (x + (slot - w) / 2.0, (bar - h) / 2.0, w, h)
+}
+
 fn outside_bar((x, y, w, h): (i32, i32, i32, i32), point: LPARAM) -> bool {
     let (px, py) = xy(point);
     !(x..x + w).contains(&(px as i32)) || !(y..y + h).contains(&(py as i32))
@@ -2087,6 +2277,16 @@ fn outside_bar((x, y, w, h): (i32, i32, i32, i32), point: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_badge_is_centered_and_scales_evenly() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let (x, y, w, h) = input_badge_bounds(10.0, 31.0 * scale, 30.0 * scale, scale);
+            assert_eq!(x + w / 2.0, 10.0 + 15.5 * scale);
+            assert_eq!(y + h / 2.0, 15.0 * scale);
+            assert_eq!((w, h), (24.0 * scale, 18.0 * scale));
+        }
+    }
 
     #[test]
     fn click_on_another_menu_is_not_an_outside_dismissal() {
@@ -2151,7 +2351,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let (x, _) = xy(lp);
             with_bar(|b| {
                 if let Some(id) = b.id_at(x) {
-                    b.press_feedback();
+                    if id != INPUT_LANG {
+                        b.press_feedback();
+                    }
                     b.click(id);
                 } else {
                     b.close_menu();
@@ -2226,13 +2428,21 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         m if m == WM_APP + 22 => {
             with_bar(|b| {
-                if let Some(r) = &b.radios {
-                    while let Ok(s) = r.snapshots.try_recv() {
-                        b.wifi = s.wifi;
-                        b.bt = s.bluetooth;
-                    }
+                let Some(r) = &b.radios else {
+                    return;
+                };
+                let Some(s) = r.snapshots.try_iter().last() else {
+                    return;
+                };
+                if (b.wifi, b.bt) == (s.wifi, s.bluetooth) {
+                    return;
                 }
-                b.relayout();
+                let wifi_visibility_changed = b.wifi.is_some() != s.wifi.is_some();
+                b.wifi = s.wifi;
+                b.bt = s.bluetooth;
+                if wifi_visibility_changed {
+                    b.relayout();
+                }
                 b.render();
             });
             LRESULT(0)
@@ -2247,6 +2457,62 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             });
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == T_INPUT => {
+            with_bar(|b| {
+                let _ = SetTimer(Some(hwnd), T_INPUT, 650, None);
+                b.refresh_input_utility();
+            });
+            LRESULT(0)
+        }
+        WM_INPUT_UTILITY => {
+            with_bar(|b| {
+                if let Some(result) = b.input_reply.take().and_then(|reply| reply.try_recv().ok()) {
+                    let (app, mode) = match result {
+                        Some((app, mode)) => (Some(app), mode),
+                        None => (None, None),
+                    };
+                    if b.input_toggle_pending {
+                        return;
+                    }
+                    let visible_change = app.is_some() != b.input_utility.is_some();
+                    let changed_app = app.as_ref().map(|app| (&app.path, &app.pids))
+                        != b.input_utility.as_ref().map(|app| (&app.path, &app.pids));
+                    if changed_app {
+                        b.input_seen = None;
+                    }
+                    b.input_utility = app;
+                    let mode_changed = b.update_input_mode(mode);
+                    if visible_change {
+                        b.relayout();
+                        b.render();
+                    } else if mode_changed {
+                        b.update_input_label();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_INPUT_SWITCH => {
+            with_bar(|b| {
+                let Some(mode) = b.input_switch_reply.take().and_then(|r| r.try_recv().ok()) else {
+                    return;
+                };
+                b.input_toggle_pending = false;
+                if mode.is_some() && b.update_input_mode(mode) {
+                    b.update_input_label();
+                }
+                azr_platform::log::line(
+                    "input-mode",
+                    match mode {
+                        Some('E') => "E",
+                        Some('V') => "V",
+                        _ => "change not confirmed",
+                    },
+                );
+                let _ = SetTimer(Some(hwnd), T_INPUT, 150, None);
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             let id = wp.0;
             if id == T_CLOCK {
@@ -2258,6 +2524,9 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 );
             }
             with_bar(|b| {
+                if id == T_STATUS {
+                    b.refresh_input_utility();
+                }
                 b.relayout();
                 b.render();
             });

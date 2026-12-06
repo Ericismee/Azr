@@ -45,6 +45,7 @@ pub const WM_ICONS: u32 = WM_APP + 3;
 pub const WM_APPBAR_SYNC: u32 = WM_APP + 4;
 const WM_DOCK_FOREGROUND: u32 = WM_APP + 98;
 const WM_DOCK_SWITCHING: u32 = WM_APP + 99;
+const WM_DOCK_RECENT_DOCS: u32 = WM_APP + 180;
 const STRIP_ENTER: u32 = WM_APP + 5;
 const STRIP_LEAVE: u32 = WM_APP + 6;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -89,6 +90,7 @@ const CMD_TRASH_EMPTY: usize = 10;
 const CMD_STACK_FOLDER: usize = 11;
 const CMD_FORGET: usize = 12;
 const CMD_STACK: usize = 100;
+const CMD_RECENT_DOCS: usize = 200;
 const RECENTS_KEEP: usize = 8;
 const RECENTS_SHOW: usize = 3;
 const DOWNLOADS_KEY: &str = "\u{0}downloads";
@@ -124,6 +126,12 @@ struct MenuInfo {
     item: Option<Item>,
     trash: bool,
     special: Option<&'static str>,
+}
+
+struct RecentMenu {
+    reply: std::sync::mpsc::Receiver<Vec<azr_platform::recent::Destination>>,
+    items: Vec<menu::Item>,
+    anchor: (i32, i32),
 }
 
 struct Press {
@@ -170,6 +178,8 @@ pub struct Dock {
     recents: Vec<Pin>,
     recents_path: PathBuf,
     stack_files: Vec<String>,
+    recent_menu: Option<RecentMenu>,
+    recent_docs: Vec<String>,
     items: Vec<Item>,
     signature: Vec<(String, bool, usize, String)>,
     icon_key: (
@@ -469,6 +479,8 @@ impl Dock {
                 recents,
                 recents_path,
                 stack_files: Vec::new(),
+                recent_menu: None,
+                recent_docs: Vec::new(),
                 items: vec![],
                 signature: vec![],
                 icon_key: {
@@ -1824,7 +1836,7 @@ impl Dock {
                 } else if task_manager {
                     launch::task_manager();
                 } else {
-                    launch::open(&it.path);
+                    crate::spotlight::open_app(&it.path);
                     if let Some(v) = self.views.get(idx) {
                         let _ = v.bounce(self.icon_y);
                     }
@@ -1867,7 +1879,7 @@ impl Dock {
     fn on_middle_click(&mut self, x: f32) {
         if let Some((_, Entry::App(i))) = self.entry_at(x) {
             if let Some(it) = self.items.get(i) {
-                launch::open(&it.path);
+                crate::spotlight::open_app(&it.path);
             }
         }
     }
@@ -1908,6 +1920,8 @@ impl Dock {
     }
 
     fn open_menu(&mut self, x: f32) {
+        self.recent_menu = None;
+        self.recent_docs.clear();
         self.menu_open = true;
         self.hide_popups();
         let info = self.menu_info(x);
@@ -2023,25 +2037,25 @@ impl Dock {
         while items.last().is_some_and(|i| i.separator) {
             items.pop();
         }
-        self.pending_menu = Some(info);
-        if self.menu.is_none() {
-            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.screen, self.tier).ok();
-        }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
         let bottom = self.win_pos.1 + self.card_y as i32 - (6.0 * self.dpi) as i32;
-        log::line(
-            "dock",
-            &format!(
-                "menu: kursor=({},{}) bawah={bottom} dari klik x={x}",
-                pt.x, pt.y
-            ),
-        );
+        if let Some(app) = &info.item {
+            self.request_recent_docs(app, &items, (pt.x, bottom));
+        }
+        self.pending_menu = Some(info);
+        self.show_context_items(items, (pt.x, bottom));
+    }
+
+    fn show_context_items(&mut self, items: Vec<menu::Item>, anchor: (i32, i32)) {
+        if self.menu.is_none() {
+            self.menu = Menu::new(&self.comp, self.hwnd, self.dpi, self.screen, self.tier).ok();
+        }
         if let Some(m) = self.menu.as_mut() {
             m.set_work_area(crate::display::selected().bounds);
-            if let Err(e) = m.show(&self.comp, &self.gfx, items, pt.x, bottom) {
+            if let Err(e) = m.show(&self.comp, &self.gfx, items, anchor.0, anchor.1) {
                 log::line("menu", &format!("gagal: {e}"));
                 self.on_menu_close();
             }
@@ -2050,7 +2064,99 @@ impl Dock {
         }
     }
 
+    fn request_recent_docs(&mut self, app: &Item, items: &[menu::Item], anchor: (i32, i32)) {
+        use azr_platform::recent;
+        let mut ids: Vec<_> = app
+            .hwnds
+            .iter()
+            .filter_map(|&h| azr_platform::wins::identity::aumid(h))
+            .collect();
+        if let Some(id) = recent::app_id(&app.path).or_else(|| recent::office_id(&app.path)) {
+            ids.push(id.to_string());
+        }
+        if ids.is_empty() {
+            let matches: Vec<_> = azr_platform::apps::snapshot()
+                .into_iter()
+                .filter(|item| item.name.eq_ignore_ascii_case(&app.name))
+                .filter_map(|item| recent::app_id(&item.path).map(str::to_owned))
+                .collect();
+            if let [id] = matches.as_slice() {
+                ids.push(id.clone());
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(id.to_lowercase()));
+        if ids.is_empty() {
+            return;
+        }
+        let max = ((anchor.1 - self.origin.1) as f32 / self.dpi - 235.0)
+            .div_euclid(24.0)
+            .clamp(0.0, 7.0) as u32;
+        if max == 0 {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        let icon_size = (24.0 * self.dpi).round() as i32;
+        let (send, reply) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+            };
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return;
+            }
+            let rows = recent::for_app(&ids, max, icon_size);
+            CoUninitialize();
+            if send.send(rows).is_ok() {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut _)),
+                    WM_DOCK_RECENT_DOCS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+        self.recent_menu = Some(RecentMenu {
+            reply,
+            items: items.to_vec(),
+            anchor,
+        });
+    }
+
+    fn show_recent_docs(&mut self) {
+        let Some(request) = self.recent_menu.as_ref() else {
+            return;
+        };
+        let Ok(rows) = request.reply.try_recv() else {
+            return;
+        };
+        let anchor = request.anchor;
+        if !self.menu_open || rows.is_empty() {
+            return;
+        }
+        let mut menu = vec![menu::Item::heading(crate::prefs::tr("Recents"))];
+        for row in rows {
+            let mut label: String = row.name.chars().take(33).collect();
+            if row.name.chars().count() > 33 {
+                label.push('…');
+            }
+            let item = menu::Item::action(CMD_RECENT_DOCS + self.recent_docs.len(), &label, true);
+            menu.push(if row.icon.is_some() {
+                item.with_icon(row.icon)
+            } else {
+                item.with_sym(Some(azr_core::symbols::Sym::File))
+            });
+            self.recent_docs.push(row.path);
+        }
+        menu.push(menu::Item::separator());
+        menu.extend(request.items.iter().cloned());
+        self.recent_menu = None;
+        self.show_context_items(menu, anchor);
+    }
+
     fn open_stack(&mut self) {
+        self.recent_menu = None;
+        self.recent_docs.clear();
         self.menu_open = true;
         self.hide_popups();
         let files = azr_platform::downloads::latest(10);
@@ -2165,12 +2271,16 @@ impl Dock {
             return;
         }
         let mut added = 0;
+        let mut names: std::collections::HashSet<String> = items
+            .iter()
+            .map(|item| item.name.trim().to_lowercase())
+            .collect();
         for r in &self.recents {
             if added >= RECENTS_SHOW {
                 break;
             }
             let k = key_of(&r.path);
-            if items.iter().any(|i| i.key == k) {
+            if items.iter().any(|i| i.key == k) || !names.insert(r.name.trim().to_lowercase()) {
                 continue;
             }
             items.push(Item {
@@ -2185,6 +2295,7 @@ impl Dock {
     }
 
     fn on_menu_pick(&mut self, id: usize) {
+        self.recent_menu = None;
         log::line("dock", &format!("menu: pilih {id}"));
         self.menu_open = false;
         self.start_grace();
@@ -2195,6 +2306,8 @@ impl Dock {
     }
 
     fn on_menu_close(&mut self) {
+        self.recent_menu = None;
+        self.recent_docs.clear();
         log::line("dock", "menu: ditutup");
         if let Some(m) = &self.menu {
             m.hide();
@@ -2262,6 +2375,11 @@ impl Dock {
 
     fn run_command(&mut self, cmd: usize, info: MenuInfo) {
         match cmd {
+            c if c >= CMD_RECENT_DOCS => {
+                if let Some(path) = self.recent_docs.get(c - CMD_RECENT_DOCS) {
+                    launch::open(path);
+                }
+            }
             CMD_STACK_FOLDER => {
                 if let Some(d) = azr_platform::downloads::folder() {
                     launch::open(&d.to_string_lossy());
@@ -2274,7 +2392,7 @@ impl Dock {
             }
             CMD_OPEN => {
                 if let Some(it) = &info.item {
-                    launch::open(&it.path);
+                    crate::spotlight::open_app(&it.path);
                 } else if let Some(key) = info.special {
                     if key == START_KEY {
                         if !crate::menubar::open_system_menu() {
@@ -2507,7 +2625,7 @@ impl Dock {
 }
 
 fn auto_tier(c: &sys::Conditions) -> Tier {
-    if !c.transparency || c.battery_saver || c.remote_session {
+    if !c.transparency || c.remote_session {
         Tier::Solid
     } else {
         Tier::Full
@@ -2585,6 +2703,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         MENU_CLOSE => {
             with_dock(hwnd, |d| d.on_menu_close());
+            LRESULT(0)
+        }
+        WM_DOCK_RECENT_DOCS => {
+            with_dock(hwnd, |d| d.show_recent_docs());
             LRESULT(0)
         }
         WM_TIMER => {

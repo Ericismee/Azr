@@ -387,6 +387,180 @@ pub fn tray_apps(own_pid: u32) -> Vec<TrayApp> {
     out
 }
 
+pub fn running_input_app() -> Option<TrayApp> {
+    let (pid, exe) = processes().into_iter().find(|(_, exe)| {
+        matches!(
+            exe.as_str(),
+            "evkey.exe"
+                | "evkey32.exe"
+                | "evkey64.exe"
+                | "evkeyarm64.exe"
+                | "unikey.exe"
+                | "unikeynt.exe"
+                | "unikey64.exe"
+                | "openkey.exe"
+                | "gotiengviet.exe"
+        )
+    })?;
+    let path = enumerate::exe_path_of_pid(pid)?;
+    let name = if exe.starts_with("evkey") {
+        "EVKey".to_string()
+    } else if exe.starts_with("unikey") {
+        "UniKey".to_string()
+    } else {
+        display_name(&exe, "", Some(&path))
+    };
+    Some(TrayApp {
+        name,
+        exe,
+        path,
+        pids: vec![pid],
+    })
+}
+
+fn icon_matches(app: &TrayApp, tooltip: &str) -> bool {
+    let tooltip = tooltip.lines().next().unwrap_or("").trim();
+    let app_name = app.name.lines().next().unwrap_or("").trim();
+    let exe_name = app.exe.trim_end_matches(".exe");
+    if tooltip.is_empty() {
+        return false;
+    }
+    if tooltip.eq_ignore_ascii_case(app_name) || tooltip.eq_ignore_ascii_case(exe_name) {
+        return true;
+    }
+    let tooltip = tooltip.to_lowercase();
+    let base = app_name.split(" - ").next().unwrap_or("").to_lowercase();
+    !base.is_empty()
+        && tooltip.strip_prefix(&base).is_some_and(|tail| {
+            tail.starts_with(" - ") || tail.starts_with(" — ") || tail.starts_with(": ")
+        })
+}
+
+pub fn accessible_input_mode(app: &TrayApp, parse: impl Fn(&str) -> Option<char>) -> Option<char> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, FindWindowW, GetClassNameW};
+
+    unsafe extern "system" fn collect_automation_children(
+        window: HWND,
+        context: LPARAM,
+    ) -> windows::core::BOOL {
+        let mut class = [0u16; 72];
+        let length = GetClassNameW(window, &mut class).max(0) as usize;
+        let name = String::from_utf16_lossy(&class[..length]);
+        if matches!(
+            name.as_str(),
+            "Windows.UI.Input.InputSite.WindowClass"
+                | "Windows.UI.Composition.DesktopWindowContentBridge"
+                | "TrayNotifyWnd"
+        ) {
+            let roots = &mut *(context.0 as *mut Vec<HWND>);
+            roots.push(window);
+        }
+        true.into()
+    }
+
+    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        return None;
+    }
+    let result = (|| unsafe {
+        let client: IUIAutomation2 =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = client.SetConnectionTimeout(200);
+        let _ = client.SetTransactionTimeout(250);
+        let condition = client
+            .CreatePropertyCondition(UIA_ControlTypePropertyId, &UIA_ButtonControlTypeId.0.into())
+            .ok()?;
+        for class in [
+            w!("Shell_TrayWnd"),
+            w!("NotifyIconOverflowWindow"),
+            w!("TopLevelWindowForOverflowXamlIsland"),
+        ] {
+            let Ok(window) = FindWindowW(class, PCWSTR::null()) else {
+                continue;
+            };
+            let mut roots = Vec::new();
+            // When Explorer's taskbar is parked, its top-level automation
+            // node is empty. The XAML input site's tree remains callable.
+            let _ = EnumChildWindows(
+                Some(window),
+                Some(collect_automation_children),
+                LPARAM((&mut roots as *mut Vec<HWND>) as isize),
+            );
+            roots.reverse();
+            roots.push(window);
+            for window in roots {
+                let Ok(root) = client.ElementFromHandle(window) else {
+                    continue;
+                };
+                let Ok(buttons) = root.FindAll(TreeScope_Descendants, &condition) else {
+                    continue;
+                };
+                for button in (0..buttons.Length().unwrap_or(0).min(128))
+                    .filter_map(|i| buttons.GetElement(i).ok())
+                {
+                    let Ok(name) = button.CurrentName() else {
+                        continue;
+                    };
+                    let name = name.to_string();
+                    if icon_matches(app, &name) {
+                        let mode = parse(&name).or_else(|| {
+                            button
+                                .CurrentHelpText()
+                                .ok()
+                                .and_then(|tip| parse(&tip.to_string()))
+                        });
+                        if mode.is_some() {
+                            return mode;
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })();
+    unsafe { CoUninitialize() };
+    result
+}
+
+/// Deliver EVKey's own tray click without revealing Explorer's taskbar.
+pub fn switch_evkey_mode(app: &TrayApp) -> bool {
+    evkey_tray_click(app, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN)
+}
+
+fn evkey_tray_click(app: &TrayApp, event: u32) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, PostMessageW, WM_USER,
+    };
+
+    // The tray callback is a private app message. Only use it with the
+    // verified EVKey x64 build and the window owned by that running process.
+    if app.exe != "evkey64.exe" || crate::wins::names::file_version(&app.path) != Some((6, 0, 5, 0))
+    {
+        return false;
+    }
+    let Ok(window) = (unsafe { FindWindowW(w!("EVKey_MainWnd"), PCWSTR::null()) }) else {
+        return false;
+    };
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    app.pids.contains(&pid)
+        && unsafe {
+            PostMessageW(
+                Some(window),
+                WM_USER + 1,
+                WPARAM(1000),
+                LPARAM(event as isize),
+            )
+        }
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

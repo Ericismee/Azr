@@ -7,7 +7,7 @@ use azr_core::settings::{Behavior, Material, Theme};
 use azr_core::shortcuts::{Chord, Command as ShortcutCommand};
 use azr_core::symbols::Sym;
 use azr_platform::icons::Bitmap;
-use azr_platform::text::{measure, render, render_face, Style, ICON_FACE};
+use azr_platform::text::{measure, render, render_icon, Style};
 use azr_platform::{log, sys};
 use azr_ui::gfx::Gfx;
 use std::cell::RefCell;
@@ -812,7 +812,7 @@ impl Win {
         let (surf, w, h) = match hit {
             Some(v) => v,
             None => {
-                let Some(bmp) = render_face(g, &Style { px, weight: 400 }, ICON_FACE, b, b) else {
+                let Some(bmp) = render_icon(g, &Style { px, weight: 400 }, b, b) else {
                     return;
                 };
                 let Some((cd, cw, ch)) =
@@ -1893,14 +1893,16 @@ impl Win {
                         RowDef::Segments(
                             prefs::tr("Dock hide delay (Smart mode)"),
                             vec![
+                                (prefs::tr("1 second"), Action::DockHideDelay(1)),
                                 (prefs::tr("3 seconds"), Action::DockHideDelay(3)),
                                 (prefs::tr("5 seconds"), Action::DockHideDelay(5)),
                                 (prefs::tr("10 seconds"), Action::DockHideDelay(10)),
                             ],
                             match s.dock_hide_delay {
-                                5 => 1,
-                                10 => 2,
-                                _ => 0,
+                                1 => 0,
+                                5 => 2,
+                                10 => 3,
+                                _ => 1,
                             },
                         ),
                         RowDef::Segments(

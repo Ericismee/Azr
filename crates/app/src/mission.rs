@@ -232,23 +232,14 @@ pub fn step_switch(reverse: bool) {
     let active = focus::foreground();
     show();
     with_mc(|m| {
-        let count = m.tiles.len();
-        let selected = match m.switch_selection {
-            Some(i) if reverse => (i + count - 1) % count,
-            Some(i) => (i + 1) % count,
-            None => {
-                let mut other = m
-                    .tiles
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, tile)| tile.hwnd != active);
-                let first = if reverse {
-                    other.next_back()
-                } else {
-                    other.next()
-                };
-                first.map_or(0, |(i, _)| i)
-            }
+        let windows: Vec<_> = m
+            .tiles
+            .iter()
+            .map(|tile| (tile.hwnd, focus::is_alive(tile.hwnd)))
+            .collect();
+        let Some(selected) = next_live_selection(&windows, m.switch_selection, active, reverse)
+        else {
+            return;
         };
         m.switch_selection = Some(selected);
         m.set_hover(Some(selected));
@@ -262,7 +253,14 @@ pub fn accept_alt_tab() {
 }
 
 pub fn commit_switch() {
-    let target = with_mc(|m| m.switch_selection.or(m.hover).map(|i| m.tiles[i].hwnd)).flatten();
+    let target = with_mc(|m| {
+        m.switch_selection
+            .or(m.hover)
+            .and_then(|i| m.tiles.get(i))
+            .filter(|tile| focus::is_alive(tile.hwnd))
+            .map(|tile| tile.hwnd)
+    })
+    .flatten();
     close();
     if let Some(hwnd) = target {
         let activated = focus::force_foreground(hwnd);
@@ -272,6 +270,39 @@ pub fn commit_switch() {
                 &format!("switch target={hwnd} activated={activated}"),
             );
         }
+    }
+}
+
+fn next_live_selection(
+    windows: &[(isize, bool)],
+    current: Option<usize>,
+    active: isize,
+    reverse: bool,
+) -> Option<usize> {
+    let live: Vec<usize> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (_, alive))| alive.then_some(i))
+        .collect();
+    if live.is_empty() {
+        return None;
+    }
+    if let Some(position) = current.and_then(|index| live.iter().position(|&i| i == index)) {
+        let next = if reverse {
+            (position + live.len() - 1) % live.len()
+        } else {
+            (position + 1) % live.len()
+        };
+        return Some(live[next]);
+    }
+    let candidates = live.iter().copied().filter(|&i| windows[i].0 != active);
+    if reverse {
+        candidates.last().or_else(|| live.last().copied())
+    } else {
+        candidates
+            .into_iter()
+            .next()
+            .or_else(|| live.first().copied())
     }
 }
 
@@ -848,5 +879,30 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_live_selection;
+
+    #[test]
+    fn alt_tab_skips_windows_that_closed_after_overview_opened() {
+        let windows = [(10, true), (20, false), (30, true)];
+        assert_eq!(next_live_selection(&windows, Some(0), 10, false), Some(2));
+        assert_eq!(next_live_selection(&windows, Some(2), 30, false), Some(0));
+    }
+
+    #[test]
+    fn alt_tab_starts_after_active_window_and_handles_reverse() {
+        let windows = [(10, true), (20, true), (30, true)];
+        assert_eq!(next_live_selection(&windows, None, 20, false), Some(0));
+        assert_eq!(next_live_selection(&windows, None, 20, true), Some(2));
+    }
+
+    #[test]
+    fn alt_tab_returns_none_for_empty_or_all_closed_window_lists() {
+        assert_eq!(next_live_selection(&[], None, 0, false), None);
+        assert_eq!(next_live_selection(&[(10, false)], None, 0, false), None);
     }
 }

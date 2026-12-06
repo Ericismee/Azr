@@ -5,7 +5,7 @@ use crate::strip::Strip;
 use azr_core::hud::slider;
 use azr_core::hud::timeline::Timeline;
 use azr_platform::icons::Bitmap;
-use azr_platform::text::{self, Style, ICON_FACE};
+use azr_platform::text::{self, Style};
 use azr_platform::{audio, brightness, log, osd, sys};
 use azr_ui::gfx::Gfx;
 use azr_ui::glass::{GlassParams, Tier};

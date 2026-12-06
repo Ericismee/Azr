@@ -34,6 +34,7 @@ pub mod sys;
 pub mod text;
 pub mod time;
 pub mod tray;
+mod tray_state;
 pub mod updates;
 pub mod vdesk;
 pub mod wic;

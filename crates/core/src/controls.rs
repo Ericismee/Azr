@@ -16,6 +16,7 @@ pub enum Kind {
     Display,
     Sound,
     Battery,
+    BatterySaver,
     Lock,
     Mission,
     Apps,
@@ -23,7 +24,7 @@ pub enum Kind {
     Timer,
 }
 
-pub const ALL: [Kind; 19] = [
+pub const ALL: [Kind; 20] = [
     Kind::Wifi,
     Kind::Bluetooth,
     Kind::Hotspot,
@@ -38,6 +39,7 @@ pub const ALL: [Kind; 19] = [
     Kind::Display,
     Kind::Sound,
     Kind::Battery,
+    Kind::BatterySaver,
     Kind::Lock,
     Kind::Mission,
     Kind::Apps,
@@ -94,6 +96,7 @@ impl Kind {
             Kind::Display => "display",
             Kind::Sound => "sound",
             Kind::Battery => "battery",
+            Kind::BatterySaver => "battery-saver",
             Kind::Lock => "lock",
             Kind::Mission => "mission",
             Kind::Apps => "apps",
@@ -113,7 +116,8 @@ impl Kind {
             | Kind::Hotspot
             | Kind::Share
             | Kind::Focus
-            | Kind::Battery => (2, 1),
+            | Kind::Battery
+            | Kind::BatterySaver => (2, 1),
             Kind::NowPlaying => (2, 2),
             Kind::Display | Kind::Sound => (4, 1),
             _ => (1, 1),
@@ -131,7 +135,7 @@ impl Kind {
             Kind::Display | Kind::DarkMode => Category::Display,
             Kind::Sound => Category::Sound,
             Kind::NowPlaying => Category::Media,
-            Kind::Battery => Category::Battery,
+            Kind::Battery | Kind::BatterySaver => Category::Battery,
             _ => Category::Utilities,
         }
     }
@@ -152,6 +156,7 @@ impl Kind {
             Kind::Display => "Display",
             Kind::Sound => "Sound",
             Kind::Battery => "Battery",
+            Kind::BatterySaver => "Battery Saver",
             Kind::Lock => "Lock Screen",
             Kind::Mission => "Overview",
             Kind::Apps => "Applications",
@@ -240,6 +245,7 @@ pub fn default_layout() -> Vec<Kind> {
         Kind::Focus,
         Kind::Display,
         Kind::Sound,
+        Kind::BatterySaver,
     ]
 }
 
@@ -354,6 +360,9 @@ mod tests {
         assert_eq!((at(Kind::Mission).col, at(Kind::Mission).row), (3, 2));
         assert_eq!(at(Kind::Display).w, 4);
         assert_eq!(at(Kind::Sound).row, at(Kind::Display).row + 1);
+        assert_eq!(at(Kind::BatterySaver).row, at(Kind::Sound).row + 1);
+        assert_eq!(Kind::parse("battery-saver"), Some(Kind::BatterySaver));
+        assert_eq!(Kind::BatterySaver.category(), Category::Battery);
         assert!(rows >= 6);
     }
 

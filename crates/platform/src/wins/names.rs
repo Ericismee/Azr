@@ -2,10 +2,43 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO,
 };
 
 static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+pub fn file_version(path: &str) -> Option<(u16, u16, u16, u16)> {
+    unsafe {
+        let path = HSTRING::from(path);
+        let size = GetFileVersionInfoSizeW(&path, None);
+        if size == 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()).ok()?;
+        let mut info = std::ptr::null_mut();
+        let mut bytes = 0;
+        if !VerQueryValueW(
+            data.as_ptr().cast(),
+            windows::core::w!("\\"),
+            &mut info,
+            &mut bytes,
+        )
+        .as_bool()
+            || info.is_null()
+            || bytes < std::mem::size_of::<VS_FIXEDFILEINFO>() as u32
+        {
+            return None;
+        }
+        let info = (info as *const VS_FIXEDFILEINFO).read_unaligned();
+        Some((
+            (info.dwFileVersionMS >> 16) as u16,
+            info.dwFileVersionMS as u16,
+            (info.dwFileVersionLS >> 16) as u16,
+            info.dwFileVersionLS as u16,
+        ))
+    }
+}
 
 fn read(path: &str) -> String {
     unsafe {

@@ -42,15 +42,22 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 pub fn begin_dismiss(rect: (i32, i32, i32, i32), target: isize, msg: u32) {
     end_dismiss();
+    TARGET.store(target, Ordering::Relaxed);
+    MSG.store(msg, Ordering::Relaxed);
+    update_dismiss_for(rect, target, msg);
+    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(proc), None, 0) } {
+        HOOK.store(h.0 as isize, Ordering::Relaxed);
+    }
+}
+
+pub fn update_dismiss_for(rect: (i32, i32, i32, i32), target: isize, msg: u32) {
+    if TARGET.load(Ordering::Relaxed) != target || MSG.load(Ordering::Relaxed) != msg {
+        return;
+    }
     RECT[0].store(rect.0, Ordering::Relaxed);
     RECT[1].store(rect.1, Ordering::Relaxed);
     RECT[2].store(rect.2, Ordering::Relaxed);
     RECT[3].store(rect.3, Ordering::Relaxed);
-    TARGET.store(target, Ordering::Relaxed);
-    MSG.store(msg, Ordering::Relaxed);
-    if let Ok(h) = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(proc), None, 0) } {
-        HOOK.store(h.0 as isize, Ordering::Relaxed);
-    }
 }
 
 pub fn end_dismiss_for(target: isize, msg: u32) {

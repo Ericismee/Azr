@@ -105,6 +105,7 @@ pub fn merge(
     recent: &dyn Fn(isize) -> i64,
     seen: &mut Vec<String>,
 ) -> Vec<Item> {
+    let mut pinned_keys = std::collections::HashSet::new();
     let mut items: Vec<Item> = pins
         .iter()
         .map(|p| Item {
@@ -114,6 +115,7 @@ pub fn merge(
             pinned: true,
             hwnds: vec![],
         })
+        .filter(|i| pinned_keys.insert(i.key.clone()))
         .collect();
 
     let mut extra: Vec<Item> = Vec::new();

@@ -11,20 +11,29 @@ use windows::Win32::Graphics::Gdi::{
 
 pub const ICON_FACE: &str = "Segoe Fluent Icons";
 
+fn text_font_availability() -> (bool, bool) {
+    static AVAILABLE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| (load_bundled_fonts(), font_exists("Segoe UI Variable Text")))
+}
+
 pub fn text_face() -> &'static str {
     static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
     FACE.get_or_init(|| {
-        let preferred = pick_face(load_bundled_fonts(), font_exists("Segoe UI Variable Text"));
-        [preferred, "Segoe UI Variable Text", "Segoe UI", "Arial"]
-            .into_iter()
-            .find(|face| supports_ui_text(face))
-            .unwrap_or("Segoe UI")
+        let (inter, segoe_variable) = text_font_availability();
+        choose_text_face(inter, segoe_variable, supports_ui_text)
     })
 }
 
 fn supports_ui_text(face: &str) -> bool {
+    supports_glyphs(face, "Azr 019 Àăâđêôơưạảãấầẫễệổỗớờợựỵ")
+}
+
+fn supports_glyphs(face: &str, text: &str) -> bool {
     use windows::Win32::Graphics::Gdi::{GetGlyphIndicesW, GGI_MARK_NONEXISTING_GLYPHS};
-    let sample: Vec<u16> = "Azr 019 Àăâđêôơưạảãấầẫễệổỗớờợựỵ".encode_utf16().collect();
+    let sample: Vec<u16> = text.encode_utf16().collect();
+    if sample.is_empty() {
+        return true;
+    }
     let mut glyphs = vec![0; sample.len()];
     unsafe {
         let dc = CreateCompatibleDC(None);
@@ -61,6 +70,87 @@ pub fn pick_face(bundled_inter: bool, segoe_variable: bool) -> &'static str {
     } else {
         "Segoe UI"
     }
+}
+
+fn choose_text_face(
+    bundled_inter: bool,
+    segoe_variable: bool,
+    mut supports: impl FnMut(&str) -> bool,
+) -> &'static str {
+    let mut candidates = Vec::with_capacity(4);
+    if bundled_inter {
+        candidates.push("Inter");
+    }
+    if segoe_variable {
+        candidates.push("Segoe UI Variable Text");
+    }
+    candidates.extend(["Segoe UI", "Arial"]);
+    candidates
+        .into_iter()
+        .find(|face| supports(face))
+        .unwrap_or("Segoe UI")
+}
+
+fn choose_icon_face(
+    fluent_icons: bool,
+    mdl2_assets: bool,
+    ui_symbol: bool,
+    mut supports: impl FnMut(&str) -> bool,
+) -> Option<&'static str> {
+    let mut candidates = Vec::with_capacity(3);
+    if fluent_icons {
+        candidates.push("Segoe Fluent Icons");
+    }
+    if mdl2_assets {
+        candidates.push("Segoe MDL2 Assets");
+    }
+    if ui_symbol {
+        candidates.push("Segoe UI Symbol");
+    }
+    candidates.into_iter().find(|face| supports(face))
+}
+
+fn text_face_for(text: &str) -> &'static str {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static str>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(face) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(text)
+        .copied()
+    {
+        return face;
+    }
+    let preferred = text_face();
+    let face = if supports_glyphs(preferred, text) {
+        preferred
+    } else {
+        let (inter, segoe_variable) = text_font_availability();
+        choose_text_face(inter, segoe_variable, |face| supports_glyphs(face, text))
+    };
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(text.to_owned(), face);
+    face
+}
+
+pub fn render_icon(text: &str, style: &Style, w: i32, h: i32) -> Option<Bitmap> {
+    static FACES: std::sync::OnceLock<(bool, bool, bool)> = std::sync::OnceLock::new();
+    let (fluent_icons, mdl2_assets, ui_symbol) = *FACES.get_or_init(|| {
+        (
+            font_exists("Segoe Fluent Icons"),
+            font_exists("Segoe MDL2 Assets"),
+            font_exists("Segoe UI Symbol"),
+        )
+    });
+    let face = choose_icon_face(fluent_icons, mdl2_assets, ui_symbol, |face| {
+        supports_glyphs(face, text)
+    })?;
+    render_face(text, style, face, w, h)
 }
 
 fn load_bundled_fonts() -> bool {
@@ -176,7 +266,7 @@ pub fn measure(text: &str, style: &Style) -> (i32, i32) {
             px: style.px * SS,
             weight: style.weight,
         };
-        let f = font(&big, text_face());
+        let f = font(&big, text_face_for(text));
         let old = SelectObject(dc, HGDIOBJ(f.0));
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = SIZE::default();
@@ -189,7 +279,7 @@ pub fn measure(text: &str, style: &Style) -> (i32, i32) {
 }
 
 pub fn render(text: &str, style: &Style, w: i32, h: i32) -> Option<Bitmap> {
-    render_face(text, style, text_face(), w, h)
+    render_face(text, style, text_face_for(text), w, h)
 }
 
 pub fn render_face(text: &str, style: &Style, face: &str, w: i32, h: i32) -> Option<Bitmap> {
@@ -300,12 +390,75 @@ fn render_raw(text: &str, style: &Style, face: &str, w: i32, h: i32) -> Option<B
 
 #[cfg(test)]
 mod tests {
-    use super::{pick_face, supports_ui_text, text_face};
+    use super::{choose_icon_face, choose_text_face, pick_face, supports_ui_text, text_face};
+
+    #[test]
+    fn text_font_falls_back_when_preferred_face_lacks_the_actual_glyphs() {
+        let face = choose_text_face(true, true, |candidate| candidate != "Inter");
+        assert_eq!(face, "Segoe UI Variable Text");
+    }
+
+    #[test]
+    fn icon_font_falls_back_to_legacy_windows_icon_font() {
+        assert_eq!(
+            choose_icon_face(false, true, false, |_| true),
+            Some("Segoe MDL2 Assets")
+        );
+        assert_eq!(
+            choose_icon_face(false, false, true, |_| true),
+            Some("Segoe UI Symbol")
+        );
+        assert_eq!(
+            choose_icon_face(true, true, false, |candidate| candidate
+                == "Segoe MDL2 Assets"),
+            Some("Segoe MDL2 Assets")
+        );
+    }
+
+    #[test]
+    fn unsupported_icon_glyph_is_not_rendered_with_an_unrelated_font() {
+        assert_eq!(choose_icon_face(true, true, true, |_| false), None);
+    }
 
     #[test]
     fn selected_ui_font_can_draw_english_and_vietnamese() {
         assert!(supports_ui_text("Segoe UI"));
         assert!(supports_ui_text(text_face()));
+    }
+
+    #[test]
+    fn renderer_produces_visible_english_and_vietnamese_glyphs() {
+        let text = "Azr Display ắ ệ — 0123";
+        let bmp = super::render(
+            text,
+            &super::Style {
+                px: 18,
+                weight: 400,
+            },
+            320,
+            32,
+        )
+        .expect("Unicode text should render");
+        assert_eq!(bmp.bgra.len(), (bmp.w * bmp.h * 4) as usize);
+        assert!(bmp.bgra.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        assert!(super::supports_glyphs(super::text_face_for(text), text));
+    }
+
+    #[test]
+    fn common_system_icon_glyphs_render_with_the_available_icon_font() {
+        for glyph in ["\u{E713}", "\u{E721}"] {
+            let bmp = super::render_icon(
+                glyph,
+                &super::Style {
+                    px: 20,
+                    weight: 400,
+                },
+                36,
+                36,
+            )
+            .unwrap_or_else(|| panic!("system icon glyph {glyph:?} has no supported font"));
+            assert!(bmp.bgra.chunks_exact(4).any(|pixel| pixel[3] > 0));
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ mod settings_win;
 mod shortcuts;
 mod showdesktop;
 mod single_instance;
+mod soundmenu;
 mod spotlight;
 mod stage;
 mod strip;

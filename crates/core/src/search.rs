@@ -42,16 +42,42 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
 }
 
 pub fn rank(query: &str, names: &[String], limit: usize) -> Vec<usize> {
-    let mut v: Vec<(usize, u32)> = names
+    rank_with_usage(query, names, limit, |_| 0)
+}
+
+pub fn rank_with_usage(
+    query: &str,
+    names: &[String],
+    limit: usize,
+    usage: impl Fn(usize) -> u32,
+) -> Vec<usize> {
+    let mut v: Vec<(usize, u32, u32)> = names
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| score(query, n).map(|s| (i, s)))
+        .filter_map(|(i, n)| score(query, n).map(|s| (i, s, usage(i).min(65))))
         .collect();
     v.sort_by(|a, b| {
-        b.1.cmp(&a.1)
+        (b.1 == 1000)
+            .cmp(&(a.1 == 1000))
+            .then_with(|| (b.1 + b.2).cmp(&(a.1 + a.2)))
             .then_with(|| names[a.0].to_lowercase().cmp(&names[b.0].to_lowercase()))
     });
-    v.into_iter().take(limit).map(|(i, _)| i).collect()
+    v.into_iter().take(limit).map(|(i, _, _)| i).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn usage_promotes_matches_but_never_hides_an_exact_match() {
+    let names = [
+        "Brave Beta".into(),
+        "Brave".into(),
+        "Brave Nightly".into(),
+        "Word".into(),
+    ];
+    let boost = |i| if i == 2 || i == 3 { 60 } else { 0 };
+    assert_eq!(rank_with_usage("Brave", &names, 4, boost)[..2], [1, 2]);
+    assert_eq!(rank_with_usage("Bra", &names, 4, boost)[0], 2);
+    assert!(!rank_with_usage("Bra", &names, 4, boost).contains(&3));
 }
 
 pub fn eval(expr: &str) -> Option<f64> {

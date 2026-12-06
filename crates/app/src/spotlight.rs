@@ -7,7 +7,7 @@ use azr_core::symbols::{self, Sym};
 use azr_platform::apps::{self, App};
 use azr_platform::filesearch::{self, Hit};
 use azr_platform::icons::{self, Bitmap};
-use azr_platform::text::{measure, render, render_face, Style, ICON_FACE};
+use azr_platform::text::{measure, render, render_icon, Style};
 use azr_platform::{clipboard, keys, launch, log, sys, time};
 use azr_ui::gfx::Gfx;
 use azr_ui::glass::{GlassPanel, GlassParams};
@@ -111,6 +111,7 @@ enum HitKind {
 
 enum Run {
     Nothing,
+    App(String, bool),
     Open(String),
     Action(&'static str),
     Copy(String),
@@ -129,6 +130,7 @@ struct Spot {
     sel: usize,
     apps: Vec<App>,
     names: Vec<String>,
+    app_usage: Vec<AppUsage>,
     cat: Option<Cat>,
     filter: Option<Filter>,
     files: Vec<Hit>,
@@ -532,6 +534,7 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         sel: 0,
         apps,
         names,
+        app_usage: load_app_usage(),
         cat: None,
         filter: None,
         files: vec![],
@@ -594,6 +597,18 @@ impl Spot {
 
     fn panel_h(&self) -> f32 {
         let (g, d) = (self.geo, self.dpi);
+        if self.mode == Mode::Apps {
+            return if self.expanded.iter().any(|expanded| *expanded) {
+                (508.0 * d).min(g.max_h)
+            } else if self.query.trim().is_empty() {
+                (90.0 * d + self.sections.len().max(1) as f32 * 109.0 * d)
+                    .min(508.0 * d)
+                    .min(g.max_h)
+            } else {
+                let rows = self.rows.len().max(1).div_ceil(COLS).min(4);
+                ((95.0 + rows as f32 * 91.0) * d).min(g.max_h)
+            };
+        }
         if self.mode != Mode::Search {
             return g.max_h;
         }
@@ -806,30 +821,40 @@ impl Spot {
         Some((s, w as f32 * k, h as f32 * k))
     }
 
-    fn suggestions(&self) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        let key = |p: &str| p.replace('/', "\\").to_lowercase();
-        for f in ["pins.txt", "recents.txt"] {
-            let text = std::fs::read_to_string(paths::config_dir().join(f)).unwrap_or_default();
-            for line in text.lines() {
-                let p = key(line.split('\t').next().unwrap_or("").trim());
-                if p.is_empty() {
-                    continue;
-                }
-                if let Some(i) = self.apps.iter().position(|a| key(&a.path) == p) {
-                    if !out.contains(&i) {
-                        out.push(i);
-                    }
-                }
-                if out.len() >= COLS {
-                    return out;
-                }
-            }
+    fn app_matches(&self, query: &str, max: usize) -> Vec<App> {
+        let needle = if query.to_ascii_lowercase().ends_with(".exe") {
+            &query[..query.len() - 4]
+        } else {
+            query
+        };
+        let boosts: HashMap<_, _> = self
+            .app_usage
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                (
+                    entry.path.as_str(),
+                    entry.count.min(8) * 3
+                        + entry.searches.min(6) * 5
+                        + 10_u32.saturating_sub(i as u32),
+                )
+            })
+            .collect();
+        let mut matches = search::rank_with_usage(needle, &self.names, max, |i| {
+            boosts
+                .get(azr_core::dock::items::key_of(&self.apps[i].path).as_str())
+                .copied()
+                .unwrap_or(0)
+        })
+        .into_iter()
+        .map(|i| self.apps[i].clone())
+        .collect::<Vec<_>>();
+        if let Some(app) = apps::exact_executable(query) {
+            matches.retain(|other| !other.path.eq_ignore_ascii_case(&app.path));
+            matches.insert(0, app);
+            matches.truncate(max);
         }
-        let mut rest: Vec<usize> = (0..self.apps.len()).filter(|i| !out.contains(i)).collect();
-        rest.sort_by_key(|&i| self.apps[i].name.to_lowercase());
-        out.extend(rest.into_iter().take(COLS - out.len()));
-        out
+        matches
     }
 
     fn rebuild_rows(&mut self) {
@@ -871,12 +896,12 @@ impl Spot {
                     }
                 }
                 if f.is_none() || f == Some(Filter::Apps) {
-                    for i in search::rank(&q, &self.names, if f.is_some() { 8 } else { 5 }) {
+                    for app in self.app_matches(&q, if f.is_some() { 8 } else { 5 }) {
                         self.rows.push(Row {
                             kind: RKind::App,
-                            title: self.apps[i].name.clone(),
+                            title: app.name,
                             sub: prefs::tr("Applications").to_string(),
-                            path: self.apps[i].path.clone(),
+                            path: app.path,
                         });
                     }
                 }
@@ -931,24 +956,89 @@ impl Spot {
                     sections.push((title, start..rows.len()));
                 };
                 let (mut rows, mut sections) = (Vec::new(), Vec::new());
-                let sugg = self.suggestions();
-                push(
-                    &mut rows,
-                    &mut sections,
-                    prefs::tr("Suggestions").to_string(),
-                    sugg,
-                    &self.apps,
-                );
-                for c in appcat::ALL {
-                    let mut v: Vec<usize> = (0..self.apps.len())
-                        .filter(|&i| appcat::guess(&self.apps[i].name, &self.apps[i].path) == c)
-                        .collect();
-                    v.sort_by_key(|&i| self.apps[i].name.to_lowercase());
+                let usage = &self.app_usage;
+                let key = azr_core::dock::items::key_of;
+                let mut indexed = std::collections::HashSet::new();
+                let by_path: HashMap<_, _> = self
+                    .apps
+                    .iter()
+                    .enumerate()
+                    .map(|(i, a)| (key(&a.path), i))
+                    .collect();
+                let mut recent = usage
+                    .iter()
+                    .filter_map(|entry| by_path.get(&entry.path).copied())
+                    .collect::<Vec<_>>();
+                let dock_recents = std::fs::read_to_string(paths::config_dir().join("recents.txt"))
+                    .unwrap_or_default();
+                for (path, name) in dock_recents
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                {
+                    let matching = by_path.get(&key(path)).copied().or_else(|| {
+                        let mut same_name = self
+                            .apps
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, app)| app.name.eq_ignore_ascii_case(name.trim()));
+                        let first = same_name.next()?.0;
+                        same_name.next().is_none().then_some(first)
+                    });
+                    if let Some(i) = matching.filter(|i| !recent.contains(i)) {
+                        recent.push(i);
+                    }
+                }
+                recent.truncate(COLS);
+                let mut frequent = usage
+                    .iter()
+                    .filter(|entry| entry.count > 1)
+                    .collect::<Vec<_>>();
+                frequent.sort_by_key(|entry| {
+                    std::cmp::Reverse(u64::from(entry.count) + u64::from(entry.searches))
+                });
+                let frequent = frequent
+                    .into_iter()
+                    .filter_map(|entry| by_path.get(&entry.path).copied())
+                    .filter(|i| !recent.contains(i))
+                    .take(COLS)
+                    .collect::<Vec<_>>();
+                for (label, indices) in [("Recent apps", recent), ("Most used", frequent)] {
+                    let unique = indices.into_iter().filter(|i| indexed.insert(*i)).collect();
                     push(
                         &mut rows,
                         &mut sections,
-                        prefs::tr(c.title()).to_string(),
-                        v,
+                        prefs::tr(label).to_string(),
+                        unique,
+                        &self.apps,
+                    );
+                }
+                let mut installed = Vec::new();
+                let mut system = Vec::new();
+                let mut files = Vec::new();
+                for (i, app) in self
+                    .apps
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !indexed.contains(i))
+                {
+                    if !app.listed {
+                        files.push(i);
+                    } else if appcat::guess(&app.name, &app.path) == appcat::Cat::System {
+                        system.push(i);
+                    } else {
+                        installed.push(i);
+                    }
+                }
+                for (label, category) in [
+                    ("Installed apps", installed),
+                    ("System apps", system),
+                    ("Other executables", files),
+                ] {
+                    push(
+                        &mut rows,
+                        &mut sections,
+                        prefs::tr(label).to_string(),
+                        category,
                         &self.apps,
                     );
                 }
@@ -959,13 +1049,12 @@ impl Spot {
                 }
             }
             Mode::Apps => {
-                for i in search::rank(&q, &self.names, 200) {
-                    let a = &self.apps[i];
+                for a in self.app_matches(&q, 200) {
                     self.rows.push(Row {
                         kind: RKind::App,
-                        title: a.name.clone(),
+                        title: a.name,
                         sub: String::new(),
-                        path: a.path.clone(),
+                        path: a.path,
                     });
                 }
             }
@@ -1326,7 +1415,7 @@ impl Spot {
         let (surf, w, h) = match hit {
             Some(v) => v,
             None => {
-                let Some(bmp) = render_face(g, &Style { px, weight: 400 }, ICON_FACE, b, b) else {
+                let Some(bmp) = render_icon(g, &Style { px, weight: 400 }, b, b) else {
                     return;
                 };
                 let Some((cd, cw, ch)) = symbols::crop_ink(&recolor(&bmp, rgb), bmp.w, bmp.h)
@@ -1839,9 +1928,9 @@ impl Spot {
         let (icon, ch) = if thumbs {
             (80.0 * d, 124.0 * d)
         } else {
-            (56.0 * d, 98.0 * d)
+            (47.0 * d, 84.0 * d)
         };
-        let hh = 34.0 * d;
+        let hh = 27.0 * d;
         self.view = (top, ph);
         self.cell_y.clear();
         if self.rows.is_empty() {
@@ -1871,7 +1960,7 @@ impl Spot {
             let expanded = self.expanded.get(si).copied().unwrap_or(false);
             let total = range.len();
             let shown = if expanded { total } else { total.min(COLS) };
-            if vis(y, hh) {
+            if y >= top && vis(y, hh) {
                 self.text(
                     area,
                     title,
@@ -1957,6 +2046,8 @@ impl Spot {
                             icon * 0.7,
                             1.0,
                         );
+                    } else {
+                        self.sym(area, Sym::Note, cx, iy + icon / 2.0, 24.0 * d, fg, 0.65);
                     }
                 } else if let Some(s) = self.icon_surface(&row.path, (icon * 1.6) as i32) {
                     self.sprite(area, &s, cx - icon / 2.0, iy, icon, icon, 1.0);
@@ -1972,6 +2063,7 @@ impl Spot {
                             B: fg[2],
                         },
                     );
+                    self.sym(area, Sym::Grid, cx, iy + icon / 2.0, 22.0 * d, fg, 0.65);
                 }
                 let lpx = (12.0 * d).round() as i32;
                 if let Some((label, width, height)) =
@@ -2095,6 +2187,15 @@ impl Spot {
                             G: fg[1],
                             B: fg[2],
                         },
+                    );
+                    self.sym(
+                        content,
+                        Sym::Grid,
+                        cx,
+                        cy0 + 8.0 * d + icon / 2.0,
+                        22.0 * d,
+                        fg,
+                        0.65,
                     );
                 }
                 let lw = self
@@ -2250,6 +2351,13 @@ impl Spot {
                 RKind::App | RKind::File => {
                     if let Some(s) = self.icon_surface(&row.path, (ic * 2.0) as i32) {
                         self.sprite(area, &s, icx - ic / 2.0, icy - ic / 2.0, ic, ic, 1.0);
+                    } else {
+                        let icon = if matches!(row.kind, RKind::App) {
+                            Sym::Grid
+                        } else {
+                            Sym::Note
+                        };
+                        self.sym(area, icon, icx, icy, 19.0 * d, fg, 0.75);
                     }
                 }
                 RKind::Calc => {
@@ -2389,7 +2497,8 @@ impl Spot {
             return Run::Nothing;
         };
         match r.kind {
-            RKind::App | RKind::Web | RKind::File => Run::Open(r.path),
+            RKind::App => Run::App(r.path, !self.query.trim().is_empty()),
+            RKind::Web | RKind::File => Run::Open(r.path),
             RKind::Calc => Run::Nothing,
             RKind::Action(i) => Run::Action(ACTIONS[i].id),
             RKind::Clip => Run::Copy(r.path),
@@ -2502,10 +2611,74 @@ fn run_action(id: &str) {
     }
 }
 
+struct AppUsage {
+    path: String,
+    count: u32,
+    searches: u32,
+}
+
+fn load_app_usage() -> Vec<AppUsage> {
+    std::fs::read_to_string(paths::config_dir().join("apps-usage.tsv"))
+        .unwrap_or_default()
+        .lines()
+        .take(100)
+        .filter_map(|line| {
+            let (stats, path) = line.split_once('\t')?;
+            let (count, searches) = stats.split_once(':').unwrap_or((stats, "0"));
+            Some(AppUsage {
+                path: path.to_string(),
+                count: count.parse().ok()?,
+                searches: searches.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+pub fn open_app(path: &str) {
+    open_app_with_usage(path, false);
+}
+
+fn open_app_with_usage(path: &str, from_search: bool) {
+    launch::open(path);
+    let key = azr_core::dock::items::key_of(path);
+    if key.is_empty() || key.contains(['\t', '\r', '\n']) {
+        return;
+    }
+    let mut usage = load_app_usage();
+    let previous = usage
+        .iter()
+        .position(|entry| entry.path == key)
+        .map(|i| usage.remove(i));
+    let count = previous
+        .as_ref()
+        .map_or(0, |entry| entry.count)
+        .saturating_add(1);
+    let searches = previous
+        .as_ref()
+        .map_or(0, |entry| entry.searches)
+        .saturating_add(u32::from(from_search));
+    usage.insert(
+        0,
+        AppUsage {
+            path: key,
+            count,
+            searches,
+        },
+    );
+    usage.truncate(100);
+    let mut data = String::new();
+    use std::fmt::Write;
+    for item in usage {
+        let _ = writeln!(data, "{}:{}\t{}", item.count, item.searches, item.path);
+    }
+    let _ = std::fs::write(paths::config_dir().join("apps-usage.tsv"), data);
+}
+
 fn perform(r: Run) {
     match r {
         Run::Nothing => {}
         Run::Open(p) => launch::open(&p),
+        Run::App(p, from_search) => open_app_with_usage(&p, from_search),
         Run::Action(id) => run_action(id),
         Run::Copy(t) => {
             clipboard::copy_text(&t);

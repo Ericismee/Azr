@@ -1,13 +1,11 @@
 use azr_platform::launch;
-use azr_platform::process;
 use azr_platform::tray::TrayApp;
 use azr_platform::wins::{enumerate, focus};
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindowVisible, IsZoomed, PostMessageW, ShowWindow, SW_RESTORE, SW_SHOWMAXIMIZED, WM_CLOSE,
+    IsWindowVisible, IsZoomed, ShowWindow, SW_RESTORE, SW_SHOWMAXIMIZED,
 };
 
 static STATES: Mutex<Option<HashMap<isize, bool>>> = Mutex::new(None);
@@ -69,32 +67,13 @@ pub fn open(app: &TrayApp) -> bool {
     false
 }
 
-/// Asks the app to close, then terminates it if it is still alive. Most tray
-/// apps answer WM_CLOSE by hiding again, so the fallback is the only reliable
-/// way to quit them without their notification-area menu.
-pub fn quit(app: &TrayApp) {
-    if app.pids.is_empty() {
-        return;
-    }
-    for &pid in &app.pids {
-        for h in enumerate::windows_of(pid) {
-            unsafe {
-                let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+pub fn close_window(app: &TrayApp) -> Option<isize> {
+    app.pids.iter().copied().find_map(|pid| {
+        let path = enumerate::exe_path_of_pid(pid)?;
+        if path.eq_ignore_ascii_case(&app.path) {
+            enumerate::main_window_of(pid)
+        } else {
+            None
         }
-    }
-    let pids = app.pids.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(2));
-        for pid in pids {
-            if process::is_alive(pid) {
-                let has_visible_window = enumerate::windows_of(pid)
-                    .into_iter()
-                    .any(|h| unsafe { IsWindowVisible(HWND(h as *mut _)).as_bool() });
-                if !has_visible_window {
-                    process::terminate(pid);
-                }
-            }
-        }
-    });
+    })
 }

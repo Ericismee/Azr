@@ -3,7 +3,7 @@ use crate::popup::Popup;
 use crate::{motion, paths, prefs};
 use azr_core::island::calendar;
 use azr_core::widgets::{self, Category, Kind, Placed};
-use azr_platform::text::{measure, render, render_face, Style, ICON_FACE};
+use azr_platform::text::{measure, render, render_icon, Style};
 use azr_platform::{launch, log, sys, time};
 use azr_ui::gfx::Gfx;
 use azr_ui::glass::{GlassParams, Tier};
@@ -745,7 +745,7 @@ impl Mgr {
             return Some(v.clone());
         }
         let b = (px as f32 * 1.6) as i32;
-        let bmp = render_face(g, &Style { px, weight: 400 }, ICON_FACE, b, b)?;
+        let bmp = render_icon(g, &Style { px, weight: 400 }, b, b)?;
         let surf = self
             .gfx
             .as_ref()?

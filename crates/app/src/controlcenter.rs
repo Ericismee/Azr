@@ -6,7 +6,7 @@ use azr_core::symbols::{self, Sym};
 use azr_platform::icons::Bitmap;
 use azr_platform::media::{self, ArtUpdate, Command};
 use azr_platform::radio::{self, Cmd as RadioCmd, Kind as RK};
-use azr_platform::text::{measure, render, render_face, Style, ICON_FACE};
+use azr_platform::text::{measure, render, render_icon, Style};
 use azr_platform::{audio, brightness, keys, launch};
 use azr_ui::gfx::Gfx;
 use azr_ui::glass::{GlassPanel, GlassParams, Tier};
@@ -45,6 +45,7 @@ const BTN_DISC: u8 = 20;
 const WM_MEDIA: u32 = WM_APP + 132;
 const WM_PRIVACY: u32 = WM_APP + 134;
 const WM_VALUES: u32 = WM_APP + 133;
+const WM_ENERGY_SAVER: u32 = WM_APP + 136;
 
 type Rect = (f32, f32, f32, f32);
 
@@ -60,6 +61,10 @@ fn r_sep_visible(cy: f32, gh: f32, dpi: f32) -> bool {
 
 fn hit(r: Rect, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn sound_tile_opens_mixer(kind: Kind) -> bool {
+    kind == Kind::Sound
 }
 
 fn glyph_of(k: Kind) -> &'static str {
@@ -78,6 +83,7 @@ fn glyph_of(k: Kind) -> &'static str {
         Kind::Display => "\u{E706}",
         Kind::Sound => "\u{E767}",
         Kind::Battery => "\u{E83F}",
+        Kind::BatterySaver => "\u{E8BE}",
         Kind::Lock => "\u{E72E}",
         Kind::Mission => "\u{E7C4}",
         Kind::Apps => "\u{E71D}",
@@ -97,6 +103,7 @@ struct Mod {
     grip: Rect,
     vertical: bool,
     cont: Option<ContainerVisual>,
+    energy_body: Option<(ContainerVisual, f32)>,
 }
 
 struct Panel {
@@ -154,6 +161,8 @@ struct Gallery {
 }
 
 struct Cc {
+    energy_pending: bool,
+    energy_unavailable: bool,
     ctl: HWND,
     comp: Compositor,
     gfx: Option<Gfx>,
@@ -226,6 +235,8 @@ pub fn init(comp: &Compositor) -> windows_core::Result<()> {
             controls::from_text_sized(&std::fs::read_to_string(layout_file()).unwrap_or_default());
         CC.with(|c| {
             *c.borrow_mut() = Some(Cc {
+                energy_pending: false,
+                energy_unavailable: false,
                 ctl: hwnd,
                 comp: comp.clone(),
                 gfx: None,
@@ -457,7 +468,9 @@ impl Cc {
         if self.closing || self.panel.is_none() {
             return;
         }
-        azr_platform::input::end_dismiss();
+        if let Some(panel) = &self.panel {
+            azr_platform::input::end_dismiss_for(panel.popup.hwnd.0 as isize, WM_CLOSE_CC);
+        }
         self.intro_items.clear();
         self.edit = false;
         if let Some(g) = self.gallery.take() {
@@ -490,6 +503,21 @@ impl Cc {
         }
     }
 
+    fn cancel_pointer_gesture(&mut self) {
+        self.pick_up = None;
+        let Some(panel) = self.panel.as_mut() else {
+            return;
+        };
+        if let Some(module) = panel.slider.take().and_then(|index| panel.mods.get(index)) {
+            raindrop(&self.comp, &module.thumb, false);
+        }
+        let dragging = panel.drag.take().is_some();
+        let resizing = panel.resize.take().is_some();
+        if (dragging || resizing) && !self.closing {
+            self.build();
+        }
+    }
+
     fn finish_close(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.ctl), T_CLOSE);
@@ -498,6 +526,7 @@ impl Cc {
         self.edit = false;
         if let Some(p) = self.panel.take() {
             let h = p.popup.hwnd;
+            azr_platform::input::end_dismiss_for(h.0 as isize, WM_CLOSE_CC);
             drop(p);
             unsafe {
                 let _ = DestroyWindow(h);
@@ -545,7 +574,7 @@ impl Cc {
             return Some(v.clone());
         }
         let b = (px as f32 * 1.6) as i32;
-        let bmp = render_face(g, &Style { px, weight: 400 }, ICON_FACE, b, b)?;
+        let bmp = render_icon(g, &Style { px, weight: 400 }, b, b)?;
         let (w, h) = (bmp.w as usize, bmp.h as usize);
         let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
         for y in 0..h {
@@ -661,6 +690,23 @@ impl Cc {
         }
     }
 
+    fn control_icon(
+        &mut self,
+        parent: &ContainerVisual,
+        kind: Kind,
+        px: i32,
+        rgb: [u8; 3],
+        cx: f32,
+        cy: f32,
+        op: f32,
+    ) {
+        if kind == Kind::BatterySaver {
+            self.symbol(parent, Sym::BatterySaver, px, rgb, cx, cy, op);
+        } else {
+            self.glyph(parent, glyph_of(kind), px, rgb, cx, cy, op);
+        }
+    }
+
     fn glyph(
         &mut self,
         parent: &ContainerVisual,
@@ -726,6 +772,7 @@ impl Cc {
 
     fn is_on(&self, k: Kind) -> bool {
         match k {
+            Kind::BatterySaver => azr_platform::sys::battery_saver(),
             Kind::Wifi => self.wifi == Some(true),
             Kind::Bluetooth => self.bt == Some(true),
             Kind::Stage => prefs::get().stage,
@@ -757,6 +804,14 @@ impl Cc {
                 Some((p, ch)) => format!("{p}%{}", if ch { " \u{26A1}" } else { "" }),
                 None => "-".to_string(),
             },
+            Kind::BatterySaver => if self.energy_unavailable {
+                prefs::tr("Unavailable")
+            } else if azr_platform::sys::battery_saver() {
+                on
+            } else {
+                off
+            }
+            .to_string(),
             Kind::Focus => prefs::tr("Focus").to_string(),
             _ => String::new(),
         }
@@ -856,7 +911,18 @@ impl Cc {
             if let Some(g) = self.glass(parent, r, radius) {
                 panels.push(g);
             }
-            let mut m = self.draw_module(parent, p, r, dpi, radius);
+            let energy_body = if p.kind == Kind::BatterySaver {
+                self.comp.CreateContainerVisual().ok().filter(|body| {
+                    parent
+                        .Children()
+                        .and_then(|children| children.InsertAtTop(body))
+                        .is_ok()
+                })
+            } else {
+                None
+            };
+            let mut m = self.draw_module(energy_body.as_ref().unwrap_or(parent), p, r, dpi, radius);
+            m.energy_body = energy_body.map(|body| (body, radius));
             m.cont = mc.clone();
             mods.push(m);
         }
@@ -1060,6 +1126,24 @@ impl Cc {
         Some((cr, cam && !mic))
     }
 
+    fn refresh_energy_tile(&mut self) {
+        let Some((placed, rect, dpi, body, radius)) = self.panel.as_ref().and_then(|panel| {
+            panel.mods.iter().find_map(|module| {
+                let (body, radius) = module.energy_body.as_ref()?;
+                Some((module.placed, module.rect, panel.dpi, body.clone(), *radius))
+            })
+        }) else {
+            return;
+        };
+        if body
+            .Children()
+            .and_then(|children| children.RemoveAll())
+            .is_ok()
+        {
+            self.draw_module(&body, &placed, rect, dpi, radius);
+        }
+    }
+
     fn draw_module(
         &mut self,
         c: &ContainerVisual,
@@ -1086,6 +1170,7 @@ impl Cc {
             grip: grip_box,
             vertical: false,
             cont: None,
+            energy_body: None,
         };
         let small = p.w == 1 && p.h == 1;
         match k {
@@ -1197,7 +1282,14 @@ impl Cc {
                 } else {
                     0.0
                 };
-                let right = if out > 0.0 { 108.0 * dpi } else { 40.0 * dpi };
+                let mixer_button = k == Kind::Sound && r.2 > 350.0 * dpi;
+                let right = if mixer_button {
+                    144.0 * dpi
+                } else if out > 0.0 {
+                    108.0 * dpi
+                } else {
+                    40.0 * dpi
+                };
                 let cy = if p.h >= 2 {
                     r.1 + r.3 - 36.0 * dpi
                 } else if titled {
@@ -1244,7 +1336,9 @@ impl Cc {
                     (Sym::Speaker, Sym::SpeakerWave, 19, 25)
                 };
                 self.symbol(c, lo, px(lo_px as f32), WHITE, r.0 + 23.0 * dpi, cy, 0.85);
-                let hi_x = if out > 0.0 {
+                let hi_x = if mixer_button {
+                    r.0 + r.2 - 127.0 * dpi
+                } else if out > 0.0 {
                     r.0 + r.2 - 86.0 * dpi
                 } else {
                     r.0 + r.2 - 21.0 * dpi
@@ -1273,6 +1367,27 @@ impl Cc {
                         0.9,
                     );
                     m.btns.push((b, 10));
+                }
+                if mixer_button {
+                    let b: Rect = (
+                        r.0 + r.2 - 100.0 * dpi,
+                        cy - 18.0 * dpi,
+                        36.0 * dpi,
+                        36.0 * dpi,
+                    );
+                    let _ = self.rrect(
+                        c,
+                        b,
+                        18.0 * dpi,
+                        Color {
+                            A: 45,
+                            R: 255,
+                            G: 255,
+                            B: 255,
+                        },
+                    );
+                    self.symbol(c, Sym::Control, px(18.0), WHITE, b.0 + b.2 / 2.0, cy, 0.9);
+                    m.btns.push((b, 11));
                 }
                 let mut thumb = Vec::new();
                 let sh = 1.0 * dpi;
@@ -1498,15 +1613,7 @@ impl Cc {
                     )
                 };
                 let _ = self.rrect(c, disc, d / 2.0, bg);
-                self.glyph(
-                    c,
-                    glyph_of(k),
-                    px(20.0),
-                    fg,
-                    disc.0 + d / 2.0,
-                    disc.1 + d / 2.0,
-                    1.0,
-                );
+                self.control_icon(c, k, px(20.0), fg, disc.0 + d / 2.0, disc.1 + d / 2.0, 1.0);
                 m.btns.push((disc, BTN_DISC));
                 let title = prefs::tr(k.title());
                 self.text(
@@ -1539,15 +1646,7 @@ impl Cc {
                 if on {
                     let _ = self.rrect(c, r, r.2 / 2.0, prefs::accent_c(245));
                 }
-                self.glyph(
-                    c,
-                    glyph_of(k),
-                    px(20.0),
-                    WHITE,
-                    r.0 + r.2 / 2.0,
-                    r.1 + r.3 / 2.0,
-                    1.0,
-                );
+                self.control_icon(c, k, px(20.0), WHITE, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 1.0);
             }
             _ => {
                 let d = r.3 * 0.58;
@@ -1575,15 +1674,7 @@ impl Cc {
                     )
                 };
                 let _ = self.rrect(c, disc, d / 2.0, bg);
-                self.glyph(
-                    c,
-                    glyph_of(k),
-                    px(16.0),
-                    fg,
-                    disc.0 + d / 2.0,
-                    disc.1 + d / 2.0,
-                    1.0,
-                );
+                self.control_icon(c, k, px(16.0), fg, disc.0 + d / 2.0, disc.1 + d / 2.0, 1.0);
                 m.btns.push((disc, BTN_DISC));
                 let tx = disc.0 + d + 11.0 * dpi;
                 let title = prefs::tr(k.title());
@@ -2285,14 +2376,38 @@ impl Cc {
                 self.build();
             }
             Kind::Display | Kind::Sound => {
-                if btn == Some(10) {
-                    self.close();
-                    if kind == Kind::Sound {
-                        keys::chord(&[0x5B, 0x11, 0x56]);
-                    } else {
-                        launch::open("ms-settings:display");
+                if sound_tile_opens_mixer(kind) {
+                    let (comp, work, top, dpi) = (self.comp.clone(), self.work, self.top, p.dpi);
+                    if crate::soundmenu::show(&comp, work, top, dpi) {
+                        self.finish_close();
                     }
+                } else if btn == Some(10) {
+                    self.close();
+                    launch::open("ms-settings:display");
                 }
+            }
+            Kind::BatterySaver => {
+                if self.energy_pending {
+                    return;
+                }
+                self.energy_pending = true;
+                self.energy_unavailable = false;
+                let control = self.ctl.0 as isize;
+                std::thread::spawn(move || {
+                    let result = azr_platform::shell::energy_saver::toggle();
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(control as *mut _)),
+                            WM_ENERGY_SAVER,
+                            WPARAM(match result {
+                                Some(true) => 1,
+                                Some(false) => 2,
+                                None => 0,
+                            }),
+                            LPARAM(0),
+                        );
+                    }
+                });
             }
             other => {
                 self.close();
@@ -2633,9 +2748,9 @@ impl Cc {
                         B: 0,
                     },
                 );
-                self.glyph(
+                self.control_icon(
                     &content,
-                    glyph_of(*k),
+                    *k,
                     (20.0 * dpi) as i32,
                     WHITE,
                     disc.0 + 22.0 * dpi,
@@ -2733,7 +2848,13 @@ impl Cc {
     }
 }
 
-fn place_slider(fill: &SpriteVisual, thumb: &[SpriteVisual], t: Rect, frac: f32, dpi: f32) {
+pub(crate) fn place_slider(
+    fill: &SpriteVisual,
+    thumb: &[SpriteVisual],
+    t: Rect,
+    frac: f32,
+    dpi: f32,
+) {
     let th = t.3 - 20.0 * dpi;
     let (kw, kh) = (KNOB.0 * dpi, KNOB.1 * dpi);
     let kx = (t.0 + t.2 * frac).clamp(t.0 + kw / 2.0, t.0 + t.2 - kw / 2.0);
@@ -2776,10 +2897,10 @@ fn place_slider_v(fill: &SpriteVisual, thumb: &[SpriteVisual], t: Rect, frac: f3
     }
 }
 
-const KNOB: (f32, f32) = (42.0, 28.0);
+pub(crate) const KNOB: (f32, f32) = (42.0, 28.0);
 const CARD_R: f32 = 0.34;
 
-const DROP_IDLE: [Color; 3] = [
+pub(crate) const DROP_IDLE: [Color; 3] = [
     Color {
         A: 45,
         R: 0,
@@ -2820,7 +2941,7 @@ const DROP_ACTIVE: [Color; 3] = [
     },
 ];
 
-fn raindrop(comp: &Compositor, thumb: &[SpriteVisual], active: bool) {
+pub(crate) fn raindrop(comp: &Compositor, thumb: &[SpriteVisual], active: bool) {
     let (cols, from, to) = if active {
         (DROP_ACTIVE, 1.0, 1.22)
     } else {
@@ -2858,6 +2979,23 @@ fn raindrop(comp: &Compositor, thumb: &[SpriteVisual], active: bool) {
 
 unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_ENERGY_SAVER => {
+            with(|c| {
+                c.energy_pending = false;
+                c.energy_unavailable = wp.0 == 0;
+                if !c.closing && !c.edit {
+                    c.refresh_energy_tile();
+                }
+            });
+            let status = match wp.0 {
+                1 => "on",
+                2 => "off",
+                _ => "unavailable",
+            };
+            azr_platform::log::line("battery-saver", status);
+            LRESULT(0)
+        }
+
         WM_PRIVACY => {
             with(|c| {
                 let Some(active) = c.privacy_rx.take().and_then(|rx| rx.try_recv().ok()) else {
@@ -2896,16 +3034,22 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let mut changed = false;
                 if let Some(m) = &c.media {
                     while let Ok(s) = m.snapshots.try_recv() {
-                        c.track = Some((s.title, s.artist, s.has_media, s.playing));
+                        let track = (s.title, s.artist, s.has_media, s.playing);
+                        changed |= c.track.as_ref() != Some(&track);
+                        c.track = Some(track);
                         match s.art {
-                            ArtUpdate::New(b) => c.art = Some(b),
-                            ArtUpdate::None => c.art = None,
+                            ArtUpdate::New(b) => {
+                                c.art = Some(b);
+                                changed = true;
+                            }
+                            ArtUpdate::None => {
+                                changed |= c.art.take().is_some();
+                            }
                             ArtUpdate::Unchanged => {}
                         }
-                        changed = true;
                     }
                 }
-                if changed && c.panel.is_some() && !c.edit {
+                if changed && c.panel.is_some() && !c.edit && !c.closing {
                     c.build();
                 }
             });
@@ -2969,6 +3113,15 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         m if m == WM_CLOSE_CC => {
             close();
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with(|c| c.cancel_pointer_gesture());
+            if msg == WM_CANCELMODE
+                && windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd
+            {
+                let _ = ReleaseCapture();
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
@@ -3228,8 +3381,15 @@ unsafe extern "system" fn gallery_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 
 #[cfg(test)]
 mod placement_tests {
-    use super::{gallery_rect, panel_scale};
+    use super::{gallery_rect, panel_scale, sound_tile_opens_mixer};
+    use azr_core::controls::Kind;
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn clicking_sound_tile_opens_mixer_without_requiring_small_button() {
+        assert!(sound_tile_opens_mixer(Kind::Sound));
+        assert!(!sound_tile_opens_mixer(Kind::Display));
+    }
 
     #[test]
     fn gallery_card_hit_region_stops_at_the_footer() {

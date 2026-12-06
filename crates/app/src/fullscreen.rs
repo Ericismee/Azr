@@ -120,6 +120,7 @@ pub fn poll() {
         crate::spotlight::close_for_fullscreen();
         crate::mission::close_for_fullscreen();
         crate::controlcenter::close_for_fullscreen();
+        crate::soundmenu::close(false);
     }
     azr_platform::log::line(
         "fullscreen",

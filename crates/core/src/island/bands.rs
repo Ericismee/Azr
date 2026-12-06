@@ -69,7 +69,8 @@ impl Analyzer {
     }
 
     pub fn push(&mut self, mono: &[f32], mut emit: impl FnMut([f32; BANDS])) {
-        for &s in mono {
+        for &raw in mono {
+            let s = if raw.is_finite() { raw } else { 0.0 };
             let w =
                 0.5 * (1.0 - (2.0 * std::f32::consts::PI * self.fill as f32 / FFT as f32).cos());
             self.buf[self.fill] = s * w;
@@ -94,6 +95,11 @@ impl Analyzer {
                 n += 1;
             }
             let scaled = sum / n.max(1) as f32 * WEIGHT[i];
+            if !scaled.is_finite() {
+                self.prev[i] = FLOOR;
+                out[i] = FLOOR;
+                continue;
+            }
             if scaled > self.peaks[i] {
                 self.peaks[i] = scaled;
             } else {
@@ -112,6 +118,18 @@ impl Analyzer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analyzer_recovers_from_non_finite_samples() {
+        let mut analyzer = Analyzer::new();
+        analyzer.push(&[f32::NAN, f32::INFINITY], |_| {});
+        let mut frames = 0;
+        analyzer.push(&sine(937.5, 48_000.0, FFT * 3), |bands| {
+            assert!(bands.iter().all(|value| (FLOOR..=1.0).contains(value)));
+            frames += 1;
+        });
+        assert_eq!(frames, 3);
+    }
 
     fn sine(freq: f32, rate: f32, n: usize) -> Vec<f32> {
         (0..n)

@@ -98,7 +98,7 @@ pub fn look(role: Role) -> Look {
         Role::Dock => {
             let mut look = settings::dock_look(&s, dark_sys);
             let conditions = sys::conditions();
-            if !conditions.transparency || conditions.battery_saver {
+            if !conditions.transparency {
                 look.solid[0] = 255;
                 look.tint[0] = 255;
                 look.liquify = false;

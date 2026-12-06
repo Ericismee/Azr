@@ -1,13 +1,73 @@
-use windows::core::w;
-use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
+use windows::core::{w, GUID};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
+    POWERBROADCAST_SETTING, SYSTEM_POWER_STATUS,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, DEVICE_NOTIFY_CALLBACK, PBT_POWERSETTINGCHANGE, SM_REMOTESESSION,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conditions {
     pub transparency: bool,
     pub battery_saver: bool,
     pub remote_session: bool,
+}
+
+const ENERGY_SAVER_STATUS: GUID = GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+static ENERGY_STATUS: AtomicU8 = AtomicU8::new(u8::MAX);
+static WATCH_ENERGY: Once = Once::new();
+
+unsafe extern "system" fn energy_changed(
+    _: *const std::ffi::c_void,
+    event: u32,
+    setting: *const std::ffi::c_void,
+) -> u32 {
+    if event == PBT_POWERSETTINGCHANGE {
+        if let Some(setting) = (setting as *const POWERBROADCAST_SETTING).as_ref() {
+            if setting.PowerSetting == ENERGY_SAVER_STATUS && setting.DataLength >= 4 {
+                let state = setting.Data[0];
+                if state <= 2 {
+                    ENERGY_STATUS.store(state, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    0
+}
+
+pub(crate) fn energy_saver_status() -> Option<bool> {
+    WATCH_ENERGY.call_once(|| {
+        let mut subscription = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
+            Callback: Some(energy_changed),
+            Context: std::ptr::null_mut(),
+        };
+        let mut registration = std::ptr::null_mut();
+        // This subscription lasts for the desktop process. Older releases
+        // leave ENERGY_STATUS unset and continue to use their battery flag.
+        unsafe {
+            let _ = PowerSettingRegisterNotification(
+                &ENERGY_SAVER_STATUS,
+                DEVICE_NOTIFY_CALLBACK,
+                HANDLE((&mut subscription as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast()),
+                &mut registration,
+            );
+        }
+    });
+    let energy = ENERGY_STATUS.load(Ordering::Relaxed);
+    (energy != u8::MAX).then_some(energy != 0)
+}
+
+pub fn battery_saver() -> bool {
+    if let Some(active) = energy_saver_status() {
+        return active;
+    }
+    let mut status = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut status).is_ok() && status.SystemStatusFlag & 1 != 0 }
 }
 
 pub fn conditions() -> Conditions {
@@ -26,13 +86,10 @@ pub fn conditions() -> Conditions {
         .is_err()
             || v != 0
     };
-    let mut ps = SYSTEM_POWER_STATUS::default();
-    let battery_saver =
-        unsafe { GetSystemPowerStatus(&mut ps).is_ok() && ps.SystemStatusFlag & 1 != 0 };
     let remote_session = unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
     Conditions {
         transparency,
-        battery_saver,
+        battery_saver: battery_saver(),
         remote_session,
     }
 }

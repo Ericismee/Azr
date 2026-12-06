@@ -36,9 +36,12 @@ pub enum Sym {
     Clock,
     Tray,
     Folder,
+    File,
+    BatterySaver,
     Wifi1,
     Wifi2,
     ChevronRight,
+    ChevronLeft,
     ChevronDown,
     ChevronUp,
     Headphones,
@@ -200,6 +203,10 @@ fn shape(sym: Sym, p: P) -> bool {
         Sym::ChevronRight => {
             line(p, (0.38, 0.22), (0.64, 0.5), 0.1) <= 0.0
                 || line(p, (0.64, 0.5), (0.38, 0.78), 0.1) <= 0.0
+        }
+        Sym::ChevronLeft => {
+            line(p, (0.62, 0.22), (0.36, 0.5), 0.1) <= 0.0
+                || line(p, (0.36, 0.5), (0.62, 0.78), 0.1) <= 0.0
         }
         Sym::ChevronDown => {
             line(p, (0.22, 0.38), (0.5, 0.64), 0.1) <= 0.0
@@ -369,6 +376,31 @@ fn shape(sym: Sym, p: P) -> bool {
             let tab = rrect(p, (0.30, 0.30), (0.18, 0.07), 0.05).abs() - 0.045 <= 0.0 && p.1 < 0.36;
             body || tab
         }
+        Sym::File => {
+            let edge = [
+                (0.24, 0.14),
+                (0.58, 0.14),
+                (0.76, 0.32),
+                (0.76, 0.86),
+                (0.24, 0.86),
+                (0.24, 0.14),
+            ];
+            edge.windows(2)
+                .any(|ends| line(p, ends[0], ends[1], 0.075) <= 0.0)
+                || line(p, (0.36, 0.52), (0.65, 0.52), 0.064) <= 0.0
+                || line(p, (0.36, 0.67), (0.59, 0.67), 0.064) <= 0.0
+        }
+        Sym::BatterySaver => {
+            let case = rrect(p, (0.45, 0.50), (0.365, 0.245), 0.10).abs() <= 0.038;
+            let terminal = line(p, (0.91, 0.42), (0.91, 0.58), 0.076) <= 0.0;
+            let along = (p.0 - p.1 + 0.045) * std::f32::consts::FRAC_1_SQRT_2;
+            let across = (p.0 + p.1 - 0.95) * std::f32::consts::FRAC_1_SQRT_2;
+            let q = along / 0.238;
+            let leaf = across.abs() <= 0.112 * (1.0 - q * q);
+            let vein = line(p, (0.31, 0.64), (0.53, 0.44), 0.038) <= 0.0;
+            let stem = line(p, (0.27, 0.66), (0.39, 0.56), 0.045) <= 0.0;
+            case || terminal || (leaf && !vein) || stem
+        }
         Sym::Clock => {
             let c = (0.5, 0.5);
             ring(p, c, 0.38, 0.09) <= 0.0
@@ -520,6 +552,8 @@ mod tests {
             Sym::Clock,
             Sym::Tray,
             Sym::Folder,
+            Sym::File,
+            Sym::BatterySaver,
             Sym::Wifi1,
             Sym::Wifi2,
             Sym::ChevronRight,
