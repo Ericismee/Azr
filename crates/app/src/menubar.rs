@@ -1237,25 +1237,6 @@ impl Bar {
         }
     }
 
-    fn rect(&self, parent: &ContainerVisual, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color) {
-        let go = || -> windows_core::Result<()> {
-            let v = self.comp.CreateSpriteVisual()?;
-            v.SetSize(Vector2 { X: w, Y: h })?;
-            v.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-            v.SetBrush(&self.comp.CreateColorBrushWithColor(c)?)?;
-            if r > 0.0 {
-                let g = self.comp.CreateRoundedRectangleGeometry()?;
-                g.SetSize(Vector2 { X: w, Y: h })?;
-                g.SetCornerRadius(Vector2 { X: r, Y: r })?;
-                let clip = self.comp.CreateGeometricClip()?;
-                clip.SetGeometry(&g)?;
-                v.SetClip(&clip)?;
-            }
-            parent.Children()?.InsertAtTop(&v)
-        };
-        let _ = go();
-    }
-
     fn draw_items(&mut self) {
         let lefts = self.left.clone();
         let rights = self.right.clone();
