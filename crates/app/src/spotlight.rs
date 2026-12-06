@@ -122,6 +122,7 @@ struct Spot {
     gfx: Gfx,
     comp: Compositor,
     dpi: f32,
+    appearance: (azr_core::settings::Look, azr_ui::glass::Tier),
     screen: (i32, i32),
     mode: Mode,
     query: String,
@@ -145,6 +146,7 @@ struct Spot {
     circles: Vec<GlassPanel>,
     text_cache: HashMap<String, (CompositionDrawingSurface, i32, i32)>,
     icon_cache: HashMap<String, Option<CompositionDrawingSurface>>,
+    icon_order: std::collections::VecDeque<String>,
     icon_workers: HashMap<i32, icons::Worker>,
     icon_refresh_queued: bool,
     geo: Geo,
@@ -475,10 +477,22 @@ fn finish_closing() {
     }
 }
 
+fn appearance() -> (azr_core::settings::Look, azr_ui::glass::Tier) {
+    let look = azr_core::settings::launcher_look(&prefs::get(), sys::apps_dark());
+    let c = sys::conditions();
+    let tier = if !c.transparency || c.battery_saver || c.remote_session {
+        azr_ui::glass::Tier::Solid
+    } else {
+        azr_ui::glass::Tier::Full
+    };
+    (look, tier)
+}
+
 fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
     let work = crate::popup::pointer_work_area();
     let screen = (work.right - work.left, work.bottom - work.top);
-    let glass = prefs::glass((10.0, 10.0), 27.0, prefs::Role::Dock);
+    let (look, tier) = appearance();
+    let glass = prefs::apply(GlassParams::dark((10.0, 10.0), 27.0), &look);
     let mut popup = Popup::new_with(
         comp,
         w!("AzrSpotlight"),
@@ -492,14 +506,6 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0,
         screen,
     );
-    let tier = {
-        let c = sys::conditions();
-        if !c.transparency || c.battery_saver || c.remote_session {
-            azr_ui::glass::Tier::Solid
-        } else {
-            azr_ui::glass::Tier::Full
-        }
-    };
     let _ = popup.panel.set_tier(tier);
     let mut g = geo(dpi, screen);
     g.win.0 += work.left;
@@ -526,6 +532,7 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         gfx,
         comp: comp.clone(),
         dpi,
+        appearance: (look, tier),
         screen,
         mode: Mode::Search,
         query: String::new(),
@@ -549,6 +556,7 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         circles: vec![],
         text_cache: HashMap::new(),
         icon_cache: HashMap::new(),
+        icon_order: std::collections::VecDeque::new(),
         icon_workers: HashMap::new(),
         icon_refresh_queued: false,
         geo: g,
@@ -582,7 +590,31 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
 
 impl Spot {
     fn look(&self) -> azr_core::settings::Look {
-        prefs::look(prefs::Role::Dock)
+        self.appearance.0
+    }
+
+    fn refresh_appearance(&mut self) {
+        let (look, tier) = appearance();
+        let (old_look, old_tier) = self.appearance;
+        if (look, tier) == self.appearance {
+            return;
+        }
+        self.appearance = (look, tier);
+        if tier == azr_ui::glass::Tier::Solid {
+            let _ = self.popup.panel.set_tier(tier);
+        }
+        if look != old_look {
+            let params = prefs::apply(GlassParams::dark((10.0, 10.0), 27.0), &look);
+            let _ = self.popup.panel.set_params(params);
+        }
+        if tier != old_tier && tier != azr_ui::glass::Tier::Solid {
+            let _ = self.popup.panel.set_tier(tier);
+        }
+        if look.fg != old_look.fg {
+            self.icon_cache.clear();
+            self.icon_order.clear();
+        }
+        self.render();
     }
 
     fn idle_rect(&self) -> Rect {
@@ -1211,7 +1243,7 @@ impl Spot {
             cy - h as f32 / 2.0,
             w as f32,
             h as f32,
-            op,
+            op.max(0.85),
         );
         w as f32
     }
@@ -1305,8 +1337,10 @@ impl Spot {
         if let Some(c) = self.icon_cache.get(&key) {
             return c.clone();
         }
-        if self.icon_cache.len() >= 512 {
-            return None;
+        if self.icon_order.len() >= 512 {
+            if let Some(old) = self.icon_order.pop_front() {
+                self.icon_cache.remove(&old);
+            }
         }
         let hwnd = self.popup.hwnd.0 as isize;
         let worker = self.icon_workers.entry(px).or_insert_with(|| {
@@ -1319,8 +1353,10 @@ impl Spot {
                 );
             })
         });
-        self.icon_cache.insert(key, None);
-        let _ = worker.requests.send(path.to_owned());
+        if worker.requests.send(path.to_owned()).is_ok() {
+            self.icon_order.push_back(key.clone());
+            self.icon_cache.insert(key, None);
+        }
         None
     }
 
@@ -1328,9 +1364,11 @@ impl Spot {
         let mut updated = false;
         for (&px, worker) in &self.icon_workers {
             for (path, bitmap) in worker.results.try_iter() {
-                let surface = bitmap.and_then(|b| Self::make_icon_surface(&self.gfx, &path, b));
-                updated |= surface.is_some();
-                self.icon_cache.insert(format!("{px}|{path}"), surface);
+                if let Some(slot) = self.icon_cache.get_mut(&format!("{px}|{path}")) {
+                    let surface = bitmap.and_then(|b| Self::make_icon_surface(&self.gfx, &path, b));
+                    updated |= surface.is_some();
+                    *slot = surface;
+                }
             }
         }
         if updated {
@@ -1462,12 +1500,8 @@ impl Spot {
 
     fn glass_circle(&self, parent: &ContainerVisual, r: Rect) -> Option<GlassPanel> {
         let base = GlassParams::dark((r.2, r.3), r.2 / 2.0);
-        let p = GlassPanel::new(
-            &self.comp,
-            parent,
-            prefs::apply(base, &prefs::look(prefs::Role::Dock)),
-        )
-        .ok()?;
+        let p = GlassPanel::new(&self.comp, parent, prefs::apply(base, &self.look())).ok()?;
+        let _ = p.set_tier(self.appearance.1);
         let _ = p.set_rect(r.0, r.1, r.2, r.3);
         let _ = p.set_radius(r.2 / 2.0);
         Some(p)
@@ -2051,19 +2085,6 @@ impl Spot {
                     }
                 } else if let Some(s) = self.icon_surface(&row.path, (icon * 1.6) as i32) {
                     self.sprite(area, &s, cx - icon / 2.0, iy, icon, icon, 1.0);
-                } else {
-                    self.rect(
-                        area,
-                        (cx - icon / 2.0, iy, icon, icon),
-                        icon * 0.23,
-                        Color {
-                            A: 60,
-                            R: fg[0],
-                            G: fg[1],
-                            B: fg[2],
-                        },
-                    );
-                    self.sym(area, Sym::Grid, cx, iy + icon / 2.0, 22.0 * d, fg, 0.65);
                 }
                 let lpx = (12.0 * d).round() as i32;
                 if let Some((label, width, height)) =
@@ -2176,27 +2197,6 @@ impl Spot {
                 }
                 if let Some(s) = self.icon_surface(&row.path, (icon * 1.6) as i32) {
                     self.sprite(content, &s, cx - icon / 2.0, cy0 + 8.0 * d, icon, icon, 1.0);
-                } else {
-                    self.rect(
-                        content,
-                        (cx - icon / 2.0, cy0 + 8.0 * d, icon, icon),
-                        icon * 0.23,
-                        Color {
-                            A: 60,
-                            R: fg[0],
-                            G: fg[1],
-                            B: fg[2],
-                        },
-                    );
-                    self.sym(
-                        content,
-                        Sym::Grid,
-                        cx,
-                        cy0 + 8.0 * d + icon / 2.0,
-                        22.0 * d,
-                        fg,
-                        0.65,
-                    );
                 }
                 let lw = self
                     .text_w(&row.title, (13.0 * d).round() as i32, 400)
@@ -2351,13 +2351,8 @@ impl Spot {
                 RKind::App | RKind::File => {
                     if let Some(s) = self.icon_surface(&row.path, (ic * 2.0) as i32) {
                         self.sprite(area, &s, icx - ic / 2.0, icy - ic / 2.0, ic, ic, 1.0);
-                    } else {
-                        let icon = if matches!(row.kind, RKind::App) {
-                            Sym::Grid
-                        } else {
-                            Sym::Note
-                        };
-                        self.sym(area, icon, icx, icy, 19.0 * d, fg, 0.75);
+                    } else if matches!(row.kind, RKind::File) {
+                        self.sym(area, Sym::File, icx, icy, 19.0 * d, fg, 0.75);
                     }
                 }
                 RKind::Calc => {
@@ -2729,6 +2724,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         m if m == prefs::WM_PREFS => {
             crate::shortcuts::sync();
             clipboard::set_enabled(prefs::get().clipboard_history);
+            with_spot(Spot::refresh_appearance);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -2741,6 +2737,10 @@ fn ctrl_down() -> bool {
 
 unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_POWERBROADCAST => {
+            with_spot(Spot::refresh_appearance);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_TIMER if wp.0 == T_FILE_QUERY => {
             let _ = KillTimer(Some(hwnd), T_FILE_QUERY);
             with_spot(|s| {

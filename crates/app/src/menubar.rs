@@ -226,6 +226,17 @@ pub fn init(comp: &Compositor) -> windows_core::Result<()> {
     Ok(())
 }
 
+pub fn refresh_battery() {
+    let current = sys::battery_status();
+    with_bar(|bar| {
+        if current != bar.battery {
+            bar.battery = current;
+            bar.relayout();
+            bar.render();
+        }
+    });
+}
+
 fn apply_prefs() {
     let want = prefs::get().menubar;
     let have = BAR.with(|c| c.borrow().is_some());
@@ -1184,14 +1195,14 @@ impl Bar {
     fn draw_battery(&mut self, x: f32, w: f32) {
         use azr_core::symbols::Sym;
         use sys::BatteryPower;
-        let Some(sys::BatteryStatus {
-            percent: pct,
-            power,
-            saver,
-        }) = self.battery
-        else {
+        let Some(status) = self.battery else {
             return;
         };
+        let sys::BatteryStatus {
+            percent: pct,
+            power,
+            ..
+        } = status;
         let d = self.dpi;
         let rgb = self.fg();
         let mode = prefs::get().battery_pct;
@@ -1206,24 +1217,12 @@ impl Bar {
         } else {
             [75, 225, 118]
         };
-        let fill = if saver {
-            if self.dark_text {
-                [170, 109, 0]
-            } else {
-                [255, 196, 54]
-            }
-        } else if matches!(power, BatteryPower::Charging | BatteryPower::Full) {
-            green
-        } else if pct <= 10 {
-            [255, 69, 58]
-        } else {
-            rgb
-        };
-        let key = format!("batt3|{bw}|{bh}|{pct}|{rgb:?}|{fill:?}|{inside}");
+        let (rim, fill) = battery_colors(status, self.dark_text, rgb, green);
+        let key = format!("batt3|{bw}|{bh}|{pct}|{rim:?}|{fill:?}|{inside}");
         let (surf, sw, sh) = match self.cache.get(&key).cloned() {
             Some(v) => v,
             None => {
-                let mut data = azr_core::logo::render_battery_pill(bw, bh, pct, rgb, fill, inside);
+                let mut data = azr_core::logo::render_battery_pill(bw, bh, pct, rim, fill, inside);
                 if inside {
                     let style = Style {
                         px: (9.5 * d).round() as i32,
@@ -1256,7 +1255,7 @@ impl Bar {
         let mark = match power {
             BatteryPower::Charging => Some((Sym::Bolt, green)),
             BatteryPower::Full => Some((Sym::Check, green)),
-            BatteryPower::PluggedIn => Some((Sym::Plug, rgb)),
+            BatteryPower::PluggedIn => Some((Sym::Bolt, rgb)),
             BatteryPower::Unplugged => None,
         };
         if let Some((sym, color)) = mark {
@@ -1355,9 +1354,6 @@ impl Bar {
 
     fn draw_input_language(&mut self, x: f32, width: f32) {
         let (bx, by, bw, bh) = input_badge_bounds(x, width, self.h as f32, self.dpi);
-        if !self.shadow {
-            let _ = self.draw_input_badge(bx, by, bw, bh);
-        }
         for (mode, label) in [(None, "·"), (Some('E'), "E"), (Some('V'), "V")] {
             if let Ok(layer) = self.comp.CreateContainerVisual() {
                 let _ = layer.SetOpacity(if self.input_mode == mode { 1.0 } else { 0.0 });
@@ -1384,49 +1380,6 @@ impl Bar {
                 }
             }
         }
-    }
-
-    fn draw_input_badge(&self, x: f32, y: f32, w: f32, h: f32) -> windows_core::Result<()> {
-        let look = prefs::look(prefs::Role::Themed);
-        let [alpha, r, g, b] = look.tint;
-        let light_tint = self.dark_text;
-        let fill = self.comp.CreateColorBrushWithColor(Color {
-            A: alpha / 2,
-            R: r,
-            G: g,
-            B: b,
-        })?;
-        let [r, g, b] = self.fg();
-        let stroke = self.comp.CreateColorBrushWithColor(Color {
-            A: (look.rim[0] / 2).clamp(24, if light_tint { 42 } else { 60 }),
-            R: r,
-            G: g,
-            B: b,
-        })?;
-        let line = self.dpi.round().max(1.0);
-        let radius = (h - line) / 2.0;
-        let geometry = self.comp.CreateRoundedRectangleGeometry()?;
-        geometry.SetOffset(Vector2 {
-            X: line / 2.0,
-            Y: line / 2.0,
-        })?;
-        geometry.SetSize(Vector2 {
-            X: w - line,
-            Y: h - line,
-        })?;
-        geometry.SetCornerRadius(Vector2 {
-            X: radius,
-            Y: radius,
-        })?;
-        let shape = self.comp.CreateSpriteShapeWithGeometry(&geometry)?;
-        shape.SetFillBrush(&fill)?;
-        shape.SetStrokeBrush(&stroke)?;
-        shape.SetStrokeThickness(line)?;
-        let visual = self.comp.CreateShapeVisual()?;
-        visual.SetSize(Vector2 { X: w, Y: h })?;
-        visual.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 })?;
-        visual.Shapes()?.Append(&shape)?;
-        self.layer.Children()?.InsertAtTop(&visual)
     }
 
     fn update_input_label(&self) {
@@ -2302,6 +2255,37 @@ fn xy(lp: LPARAM) -> (f32, f32) {
     ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32)
 }
 
+fn battery_colors(
+    status: sys::BatteryStatus,
+    light_bar: bool,
+    ink: [u8; 3],
+    green: [u8; 3],
+) -> ([u8; 3], [u8; 3]) {
+    let low = status.percent < 20
+        || (status.percent == 20 && status.power != sys::BatteryPower::Charging);
+    if low {
+        let red = if light_bar {
+            [179, 31, 41]
+        } else {
+            [255, 69, 58]
+        };
+        return (red, red);
+    }
+    if status.saver {
+        let yellow = if light_bar {
+            [170, 109, 0]
+        } else {
+            [255, 196, 54]
+        };
+        return (yellow, yellow);
+    }
+    let fill = match status.power {
+        sys::BatteryPower::Unplugged => [255, 255, 255],
+        _ => green,
+    };
+    (ink, fill)
+}
+
 fn input_badge_bounds(x: f32, slot: f32, bar: f32, dpi: f32) -> (f32, f32, f32, f32) {
     let w = (24.0 * dpi).min(slot);
     let h = (18.0 * dpi).min(bar);
@@ -2316,6 +2300,45 @@ fn outside_bar((x, y, w, h): (i32, i32, i32, i32), point: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn battery_color_respects_the_charging_boundary_and_energy_saver() {
+        use sys::BatteryPower::{Charging, Full, PluggedIn, Unplugged};
+        let white = [255, 255, 255];
+        let green = [75, 225, 118];
+        let yellow = [255, 196, 54];
+        let red = [255, 69, 58];
+        let colors = |percent, power, saver| {
+            battery_colors(
+                sys::BatteryStatus {
+                    percent,
+                    power,
+                    saver,
+                },
+                false,
+                white,
+                green,
+            )
+        };
+
+        for power in [Charging, PluggedIn, Unplugged] {
+            for saver in [false, true] {
+                assert_eq!(colors(19, power, saver), (red, red));
+            }
+        }
+        for saver in [false, true] {
+            assert_eq!(colors(20, Unplugged, saver), (red, red));
+            assert_eq!(colors(20, PluggedIn, saver), (red, red));
+        }
+        for percent in [20, 21] {
+            assert_eq!(colors(percent, Charging, false).1, green);
+            assert_eq!(colors(percent, Charging, true), (yellow, yellow));
+        }
+        assert_eq!(colors(21, Unplugged, false).1, white);
+        assert_eq!(colors(21, Unplugged, true), (yellow, yellow));
+        assert_eq!(colors(21, PluggedIn, false).1, green);
+        assert_eq!(colors(100, Full, true), (yellow, yellow));
+    }
 
     #[test]
     fn input_badge_is_centered_and_scales_evenly() {
@@ -2487,14 +2510,7 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_POWER => {
-            let current = sys::battery_status();
-            with_bar(|b| {
-                if current != b.battery {
-                    b.battery = current;
-                    b.relayout();
-                    b.render();
-                }
-            });
+            refresh_battery();
             LRESULT(0)
         }
         WM_TIMER if wp.0 == T_SIG => {

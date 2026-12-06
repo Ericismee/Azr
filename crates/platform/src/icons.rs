@@ -1,15 +1,24 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
-use windows::core::HSTRING;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW, SHParseDisplayName,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_PIDL, SHGFI_SHELLICONSIZE, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_RESIZETOFIT,
 };
+use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
 #[derive(Clone)]
 pub struct Bitmap {
@@ -107,7 +116,16 @@ pub fn load(path: &str, px: i32) -> Option<Bitmap> {
             return Some(b);
         }
     }
-    load_shell(path, px)
+    let target = path.split('?').next().unwrap_or(path);
+    if let Some(id) = target.strip_prefix("shell:AppsFolder\\") {
+        let absolute = format!("::{{4234D49B-0245-4DF3-B780-3893943456E1}}\\{id}");
+        load_shell(&absolute, px)
+            .or_else(|| load_shell(target, px))
+            .or_else(|| load_shell_icon(&absolute, px))
+            .or_else(|| load_shell_icon(target, px))
+    } else {
+        load_shell(target, px).or_else(|| load_shell_icon(target, px))
+    }
 }
 
 pub fn thumbnail(path: &str, px: i32) -> Option<Bitmap> {
@@ -169,7 +187,6 @@ pub fn thumbnail(path: &str, px: i32) -> Option<Bitmap> {
 }
 
 fn load_shell(path: &str, px: i32) -> Option<Bitmap> {
-    let path = path.split('?').next().unwrap_or(path);
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
@@ -217,10 +234,61 @@ fn load_shell(path: &str, px: i32) -> Option<Bitmap> {
         );
         ReleaseDC(None, dc);
         let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        if lines == 0 {
+        if lines == 0 || !buf.chunks_exact(4).any(|pixel| pixel[3] != 0) {
             return None;
         }
         Some(fit(Bitmap { w, h, bgra: buf }, px.max(1) as u32))
+    }
+}
+
+fn load_shell_icon(path: &str, px: i32) -> Option<Bitmap> {
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+
+    unsafe {
+        let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(path), None, &mut pidl, 0, None).ok()?;
+        let mut info = SHFILEINFOW::default();
+        let result = SHGetFileInfoW(
+            PCWSTR(pidl.cast()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_SHELLICONSIZE,
+        );
+        CoTaskMemFree(Some(pidl.cast()));
+        if result == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let bitmap = (|| {
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let source = factory.CreateBitmapFromHICON(info.hIcon).ok()?;
+            let converter = factory.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &source,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let (mut w, mut h) = (0, 0);
+            source.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 || w > 1024 || h > 1024 {
+                return None;
+            }
+            let mut bgra = vec![0; (w * h * 4) as usize];
+            converter
+                .CopyPixels(std::ptr::null(), w * 4, &mut bgra)
+                .ok()?;
+            bgra.chunks_exact(4)
+                .any(|pixel| pixel[3] != 0)
+                .then(|| fit(Bitmap { w, h, bgra }, px.max(1) as u32))
+        })();
+        let _ = DestroyIcon(info.hIcon);
+        bitmap
     }
 }
 
@@ -233,7 +301,7 @@ pub fn spawn_worker(px: i32, notify: impl Fn() + Send + 'static) -> Worker {
     let (req_tx, req_rx) = channel::<String>();
     let (res_tx, res_rx) = channel();
     std::thread::spawn(move || {
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         while let Ok(path) = req_rx.recv() {
             let bmp = load(&path, px);
             if res_tx.send((path, bmp)).is_err() {

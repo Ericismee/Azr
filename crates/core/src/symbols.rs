@@ -39,7 +39,6 @@ pub enum Sym {
     File,
     BatterySaver,
     Bolt,
-    Plug,
     Wifi1,
     Wifi2,
     ChevronRight,
@@ -405,22 +404,16 @@ fn shape(sym: Sym, p: P) -> bool {
                 ],
             ) <= 0.0
         }
-        Sym::Plug => {
-            line(p, (0.34, 0.14), (0.34, 0.38), 0.11) <= 0.0
-                || line(p, (0.66, 0.14), (0.66, 0.38), 0.11) <= 0.0
-                || rrect(p, (0.50, 0.49), (0.29, 0.17), 0.09) <= 0.0
-                || line(p, (0.50, 0.60), (0.50, 0.88), 0.13) <= 0.0
-        }
         Sym::BatterySaver => {
-            let case = rrect(p, (0.45, 0.50), (0.365, 0.245), 0.10).abs() <= 0.038;
-            let terminal = line(p, (0.91, 0.42), (0.91, 0.58), 0.076) <= 0.0;
+            let body = rrect(p, (0.455, 0.50), (0.39, 0.255), 0.105).abs() <= 0.035;
+            let cap = line(p, (0.94, 0.43), (0.94, 0.57), 0.075) <= 0.0;
             let along = (p.0 - p.1 + 0.045) * std::f32::consts::FRAC_1_SQRT_2;
             let across = (p.0 + p.1 - 0.95) * std::f32::consts::FRAC_1_SQRT_2;
-            let q = along / 0.238;
-            let leaf = across.abs() <= 0.112 * (1.0 - q * q);
-            let vein = line(p, (0.31, 0.64), (0.53, 0.44), 0.038) <= 0.0;
-            let stem = line(p, (0.27, 0.66), (0.39, 0.56), 0.045) <= 0.0;
-            case || terminal || (leaf && !vein) || stem
+            let q = along / 0.215;
+            let edge = 0.113 * (1.0 - q * q);
+            let leaf = edge >= 0.0 && (across.abs() - edge).abs() <= 0.033;
+            let stem = line(p, (0.30, 0.65), (0.53, 0.43), 0.057) <= 0.0;
+            body || cap || leaf || stem
         }
         Sym::Clock => {
             let c = (0.5, 0.5);
@@ -576,7 +569,6 @@ mod tests {
             Sym::File,
             Sym::BatterySaver,
             Sym::Bolt,
-            Sym::Plug,
             Sym::Wifi1,
             Sym::Wifi2,
             Sym::ChevronRight,

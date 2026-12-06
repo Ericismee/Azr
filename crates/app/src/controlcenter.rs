@@ -1154,6 +1154,12 @@ impl Cc {
     ) -> Mod {
         let k = p.kind;
         let on = self.is_on(k);
+        let energy = k == Kind::BatterySaver;
+        let active_ink = if energy {
+            [148, 93, 0]
+        } else {
+            prefs::accent()
+        };
         let px = |v: f32| (v * dpi) as i32;
         let rad = radius.min(r.2 / 2.0).min(r.3 / 2.0);
         let (gt, grc) = (17.0 * dpi, rad + 2.5 * dpi);
@@ -1599,7 +1605,7 @@ impl Cc {
                             G: 255,
                             B: 255,
                         },
-                        prefs::accent(),
+                        active_ink,
                     )
                 } else {
                     (
@@ -1644,9 +1650,20 @@ impl Cc {
             }
             _ if p.w == 1 && p.h == 1 => {
                 if on {
-                    let _ = self.rrect(c, r, r.2 / 2.0, prefs::accent_c(245));
+                    let active = if energy {
+                        Color {
+                            A: 245,
+                            R: 255,
+                            G: 196,
+                            B: 54,
+                        }
+                    } else {
+                        prefs::accent_c(245)
+                    };
+                    let _ = self.rrect(c, r, r.2 / 2.0, active);
                 }
-                self.control_icon(c, k, px(20.0), WHITE, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 1.0);
+                let ink = if on && energy { [46, 29, 0] } else { WHITE };
+                self.control_icon(c, k, px(20.0), ink, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, 1.0);
             }
             _ => {
                 let d = r.3 * 0.58;
@@ -1660,7 +1677,7 @@ impl Cc {
                             G: 255,
                             B: 255,
                         },
-                        prefs::accent(),
+                        active_ink,
                     )
                 } else {
                     (
@@ -2987,6 +3004,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     c.refresh_energy_tile();
                 }
             });
+            crate::menubar::refresh_battery();
             let status = match wp.0 {
                 1 => "on",
                 2 => "off",

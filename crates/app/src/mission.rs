@@ -1,13 +1,13 @@
 use crate::popup::Popup;
 use crate::prefs;
 use azr_core::mission::{grid, Rect};
-use azr_platform::icons::Bitmap;
+use azr_platform::icons::{self, Bitmap};
 use azr_platform::log;
 use azr_platform::text::{measure, render, Style};
 use azr_platform::wins::{enumerate, focus, snapshot, thumbnail, tracker};
 use azr_ui::gfx::Gfx;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ use windows::UI::Composition::{
 use windows_numerics::{Vector2, Vector3};
 
 const T_ANIM: usize = 1;
+const T_SWITCH_WINDOWS: usize = 2;
+const WM_SWITCH_ICONS: u32 = WM_APP + 2;
 const WM_ANIMATION_FRAME: u32 = WM_APP + 1;
 const ANIMATION_TIME: Duration = Duration::from_millis(190);
 const READY: u8 = 0;
@@ -94,11 +96,25 @@ impl Drop for FramePump {
 
 struct Tile {
     hwnd: isize,
+    pid: u32,
+    path: String,
     handle: Option<isize>,
     from: Rect,
     to: Rect,
     title: String,
     last_rect: Option<(i32, i32, i32, i32)>,
+}
+
+impl Tile {
+    fn still_open(&self) -> bool {
+        let hwnd = HWND(self.hwnd as *mut _);
+        let mut pid = 0;
+        let visible = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid != 0 && pid == self.pid && IsWindowVisible(hwnd).as_bool()
+        };
+        visible && !enumerate::cloaked(self.hwnd)
+    }
 }
 
 impl Drop for Tile {
@@ -123,6 +139,8 @@ struct Mc {
     done: bool,
     hover: Option<usize>,
     switch_selection: Option<usize>,
+    switch_only: bool,
+    icon_worker: Option<icons::Worker>,
     highlight: SpriteVisual,
     desks: Vec<(Rect, usize)>,
     plus: Option<Rect>,
@@ -196,6 +214,10 @@ pub fn toggle() {
 }
 
 pub fn show() {
+    show_mode(false);
+}
+
+fn show_mode(switch_only: bool) {
     if crate::fullscreen::on_selected() {
         return;
     }
@@ -204,11 +226,24 @@ pub fn show() {
     }
     let comp = CTL.with(|c| c.borrow().as_ref().map(|c| c.comp.clone()));
     let Some(comp) = comp else { return };
-    match create(&comp) {
+    match create(&comp, switch_only) {
         Ok(Some(m)) => {
             MC.with(|c| *c.borrow_mut() = Some(m));
             with_mc(|m| {
                 m.t0 = Instant::now();
+                if m.switch_only {
+                    m.done = true;
+                    m.draw_window_labels();
+                    m.queue_switch_icons();
+                    unsafe {
+                        SetTimer(Some(m.popup.hwnd), T_SWITCH_WINDOWS, 250, None);
+                    }
+                    m.popup.show_active();
+                    let root = m.popup.root();
+                    let _ = crate::motion::scalar(&m.comp, root, "Opacity", 0.0, 1.0, 75);
+                    crate::topmost::request_raise();
+                    return;
+                }
                 m.step();
                 m.popup.show_active();
                 crate::topmost::request_raise();
@@ -230,12 +265,15 @@ pub fn show() {
 
 pub fn step_switch(reverse: bool) {
     let active = focus::foreground();
-    show();
+    if with_mc(|m| !m.switch_only).unwrap_or(false) {
+        close();
+    }
+    show_mode(true);
     with_mc(|m| {
         let windows: Vec<_> = m
             .tiles
             .iter()
-            .map(|tile| (tile.hwnd, focus::is_alive(tile.hwnd)))
+            .map(|tile| (tile.hwnd, tile.still_open()))
             .collect();
         let Some(selected) = next_live_selection(&windows, m.switch_selection, active, reverse)
         else {
@@ -247,7 +285,7 @@ pub fn step_switch(reverse: bool) {
 }
 
 pub fn accept_alt_tab() {
-    if with_mc(|m| m.switch_selection.is_some()).unwrap_or(false) {
+    if with_mc(|m| m.switch_only).unwrap_or(false) {
         commit_switch();
     }
 }
@@ -257,19 +295,30 @@ pub fn commit_switch() {
         m.switch_selection
             .or(m.hover)
             .and_then(|i| m.tiles.get(i))
-            .filter(|tile| focus::is_alive(tile.hwnd))
+            .filter(|tile| tile.still_open())
             .map(|tile| tile.hwnd)
     })
     .flatten();
-    close();
     if let Some(hwnd) = target {
-        let activated = focus::force_foreground(hwnd);
+        let activated = if focus::is_minimized(hwnd) {
+            unsafe {
+                let _ = ShowWindowAsync(HWND(hwnd as *mut _), SW_RESTORE);
+            }
+            close();
+            focus::force_foreground(hwnd)
+        } else {
+            let switched = unsafe { SetForegroundWindow(HWND(hwnd as *mut _)).as_bool() };
+            close();
+            switched || focus::force_foreground(hwnd)
+        };
         if std::env::var_os("AZR_UI_TIMINGS").is_some() {
             log::line(
                 "overview",
                 &format!("switch target={hwnd} activated={activated}"),
             );
         }
+    } else {
+        close();
     }
 }
 
@@ -324,7 +373,30 @@ pub fn close() {
     }
 }
 
-fn create(comp: &Compositor) -> windows_core::Result<Option<Box<Mc>>> {
+fn switch_grid(count: usize, (width, height): (i32, i32), dpi: f32) -> Vec<Rect> {
+    let (width, height) = (width as f32, height as f32);
+    let (w, h, gap, label) = (160.0 * dpi, 76.0 * dpi, 18.0 * dpi, 32.0 * dpi);
+    let max_width = width * 0.88;
+    let max_columns = ((max_width + gap) / (w + gap)).floor().max(1.0) as usize;
+    let columns =
+        ((count as f32 * 2.0).sqrt().ceil() as usize).clamp(1, count.min(max_columns).max(1));
+    let rows = count.div_ceil(columns);
+    let frame_w = (columns as f32 * (w + gap) - gap).min(max_width);
+    let frame_h = (rows as f32 * (h + label + gap) - gap).min(height * 0.82);
+    grid(
+        &vec![(w, h); count],
+        Rect {
+            x: (width - frame_w) / 2.0,
+            y: (height - frame_h) / 2.0,
+            w: frame_w,
+            h: frame_h,
+        },
+        gap,
+        label,
+    )
+}
+
+fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<Box<Mc>>> {
     let display = crate::display::selected();
     let screen = display.size();
     let (ox, oy) = display.origin();
@@ -350,26 +422,32 @@ fn create(comp: &Compositor) -> windows_core::Result<Option<Box<Mc>>> {
     let mut tiles = Vec::new();
     let mut sizes = Vec::new();
     for w in &wins {
-        let handle = if focus::is_minimized(w.hwnd) {
+        let handle = if switch_only || focus::is_minimized(w.hwnd) {
             None
         } else {
             thumbnail::register(dst, w.hwnd)
         };
         let size = handle.and_then(thumbnail::source_size);
-        let (sw, sh) = size.unwrap_or((480, 300));
+        let (sw, sh) = size.unwrap_or(if switch_only { (160, 96) } else { (480, 300) });
         let (fx, fy, fw, fh) = if size.is_some() {
             snapshot::frame_rect(w.hwnd).unwrap_or((ox, oy, sw, sh))
         } else {
             (ox, oy, sw, sh)
         };
         sizes.push((sw as f32, sh as f32));
-        let title = if w.name.is_empty() {
-            focus::title(w.hwnd)
+        let title = if switch_only || w.name.is_empty() {
+            w.title.clone()
         } else {
             w.name.clone()
         };
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(HWND(w.hwnd as *mut _), Some(&mut pid));
+        }
         tiles.push(Tile {
             hwnd: w.hwnd,
+            pid,
+            path: w.path.clone(),
             handle: handle.filter(|handle| {
                 if size.is_none() {
                     thumbnail::unregister(*handle);
@@ -398,13 +476,19 @@ fn create(comp: &Compositor) -> windows_core::Result<Option<Box<Mc>>> {
         }
         return Ok(None);
     }
-    let area = Rect {
-        x: 60.0 * dpi,
-        y: 124.0 * dpi,
-        w: screen.0 as f32 - 120.0 * dpi,
-        h: screen.1 as f32 - 172.0 * dpi,
+    let g = if switch_only {
+        switch_grid(tiles.len(), screen, dpi)
+    } else {
+        let margin = (60.0 * dpi).min(screen.0 as f32 / 8.0);
+        let top = 124.0 * dpi;
+        let area = Rect {
+            x: margin,
+            y: top,
+            w: screen.0 as f32 - 2.0 * margin,
+            h: (screen.1 as f32 - top - 50.0 * dpi).max(1.0),
+        };
+        grid(&sizes, area, 24.0 * dpi, 34.0 * dpi)
     };
-    let g = grid(&sizes, area, 24.0 * dpi, 34.0 * dpi);
     for (t, r) in tiles.iter_mut().zip(g) {
         t.to = r;
     }
@@ -426,6 +510,8 @@ fn create(comp: &Compositor) -> windows_core::Result<Option<Box<Mc>>> {
         done: false,
         hover: None,
         switch_selection: None,
+        switch_only,
+        icon_worker: None,
         highlight,
         desks: vec![],
         plus: None,
@@ -511,7 +597,7 @@ impl Mc {
                     B: 204,
                 },
             );
-            if missing {
+            if missing && !self.switch_only {
                 let _ = self.put_text(
                     prefs::tr("Preview unavailable"),
                     (12.0 * dpi) as i32,
@@ -531,6 +617,93 @@ impl Mc {
                 r.w,
                 0.95,
             );
+        }
+    }
+
+    fn prune_switch_windows(&mut self) -> bool {
+        if self.tiles.iter().all(Tile::still_open) {
+            return false;
+        }
+        let target = self
+            .switch_selection
+            .and_then(|i| self.tiles.get(i))
+            .map(|tile| tile.hwnd);
+        self.tiles.retain(Tile::still_open);
+        if self.tiles.is_empty() {
+            return true;
+        }
+        let rects = switch_grid(
+            self.tiles.len(),
+            (self.popup.rect.2, self.popup.rect.3),
+            self.dpi,
+        );
+        for (tile, rect) in self.tiles.iter_mut().zip(rects) {
+            tile.to = rect;
+        }
+        let next = target
+            .and_then(|hwnd| self.tiles.iter().position(|tile| tile.hwnd == hwnd))
+            .or(Some(0));
+        self.switch_selection = next;
+        self.hover = None;
+        if let Ok(children) = self.popup.content.Children() {
+            let _ = children.RemoveAll();
+            let _ = children.InsertAtTop(&self.highlight);
+        }
+        self.draw_window_labels();
+        self.queue_switch_icons();
+        self.set_hover(next);
+        false
+    }
+
+    fn queue_switch_icons(&mut self) {
+        let hwnd = self.popup.hwnd.0 as isize;
+        let size = (48.0 * self.dpi).round() as i32;
+        let worker = icons::spawn_worker(size, move || unsafe {
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_SWITCH_ICONS,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        });
+        let mut seen = HashSet::new();
+        for tile in &self.tiles {
+            if seen.insert(&tile.path) {
+                let _ = worker.requests.send(tile.path.clone());
+            }
+        }
+        self.icon_worker = Some(worker);
+    }
+
+    fn receive_switch_icons(&self) {
+        let Some(worker) = &self.icon_worker else {
+            return;
+        };
+        for (path, bitmap) in worker.results.try_iter() {
+            let Some(bmp) = bitmap else {
+                continue;
+            };
+            let draw = || -> windows_core::Result<()> {
+                let surface = self.gfx.surface_from_bgra(bmp.w, bmp.h, &bmp.bgra)?;
+                let brush = self.comp.CreateSurfaceBrushWithSurface(&surface)?;
+                brush.SetStretch(CompositionStretch::Uniform)?;
+                let children = self.popup.content.Children()?;
+                for tile in self.tiles.iter().filter(|tile| tile.path == path) {
+                    let r = tile.to;
+                    let size = (48.0 * self.dpi).min(r.h * 0.8).min(r.w * 0.8);
+                    let icon = self.comp.CreateSpriteVisual()?;
+                    icon.SetBrush(&brush)?;
+                    icon.SetSize(Vector2 { X: size, Y: size })?;
+                    icon.SetOffset(Vector3 {
+                        X: (r.x + (r.w - size) / 2.0).round(),
+                        Y: (r.y + (r.h - size) / 2.0).round(),
+                        Z: 0.0,
+                    })?;
+                    children.InsertAtTop(&icon)?;
+                }
+                Ok(())
+            };
+            let _ = draw();
         }
     }
 
@@ -771,6 +944,16 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_SWITCH_ICONS => {
+            with_mc(|m| m.receive_switch_icons());
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == T_SWITCH_WINDOWS => {
+            if with_mc(Mc::prune_switch_windows).unwrap_or(false) {
+                close();
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == T_ANIM => {
             with_mc(|m| m.step());
             LRESULT(0)
@@ -861,10 +1044,17 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            let target = with_mc(|m| m.tile_at(x, y).map(|i| m.tiles[i].hwnd)).flatten();
-            close();
-            if let Some(h) = target {
-                focus::force_foreground(h);
+            let hit = with_mc(|m| {
+                let index = m.tile_at(x, y)?;
+                m.switch_selection = Some(index);
+                Some(())
+            })
+            .flatten()
+            .is_some();
+            if hit {
+                commit_switch();
+            } else {
+                close();
             }
             LRESULT(0)
         }
@@ -884,7 +1074,15 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod tests {
-    use super::next_live_selection;
+    use super::{next_live_selection, switch_grid};
+
+    #[test]
+    fn switch_grid_places_short_lists_in_one_row() {
+        let tiles = switch_grid(3, (1920, 1080), 1.0);
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].y, tiles[2].y);
+        assert!(tiles[0].x < tiles[1].x && tiles[1].x < tiles[2].x);
+    }
 
     #[test]
     fn alt_tab_skips_windows_that_closed_after_overview_opened() {

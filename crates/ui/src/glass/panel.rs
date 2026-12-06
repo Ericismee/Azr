@@ -228,19 +228,32 @@ impl GlassPanel {
     }
 
     pub fn set_params(&self, p: GlassParams) -> Result<()> {
-        let mut cur = self.p.get();
-        cur.blur_sigma = p.blur_sigma;
-        cur.saturation = p.saturation;
-        cur.tint = p.tint;
-        cur.rim = p.rim;
-        cur.solid = p.solid;
-        cur.highlight = p.highlight;
-        cur.liquify = p.liquify;
-        self.p.set(cur);
-        self.tint_brush.SetColor(p.tint)?;
-        let (w, h) = self.rim_wh.get();
-        self.paint_rim(w, h)?;
-        self.apply_tier(self.tier.get())
+        let before = self.p.get();
+        self.p.set(GlassParams {
+            size: before.size,
+            radius: before.radius,
+            ..p
+        });
+        let tier = self.tier.get();
+        if before.tint != p.tint {
+            self.tint_brush.SetColor(p.tint)?;
+        }
+        if before.rim != p.rim || before.liquify != p.liquify {
+            let (w, h) = self.rim_wh.get();
+            self.paint_rim(w, h)?;
+        }
+        let brush_changed = match tier {
+            Tier::Solid => before.solid != p.solid,
+            _ => before.blur_sigma != p.blur_sigma || before.saturation != p.saturation,
+        };
+        if brush_changed {
+            self.apply_tier(tier)
+        } else if before.highlight != p.highlight {
+            self.spec
+                .SetOpacity(p.highlight * if tier == Tier::Solid { 0.5 } else { 1.0 })
+        } else {
+            Ok(())
+        }
     }
 
     fn paint_rim(&self, w: f32, h: f32) -> Result<()> {

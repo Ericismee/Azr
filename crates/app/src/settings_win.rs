@@ -357,6 +357,16 @@ struct Dropdown {
     selected: Option<usize>,
 }
 
+#[derive(Clone)]
+struct SliderView {
+    parent: ContainerVisual,
+    track: (f32, f32, f32),
+    value_pos: (f32, f32),
+    color: [u8; 3],
+    accent: [u8; 3],
+    value: u8,
+}
+
 struct Win {
     choice_menu: Option<Menu>,
     dropdown: Option<Dropdown>,
@@ -368,6 +378,7 @@ struct Win {
     regions: Vec<Region>,
     cache: HashMap<String, (CompositionDrawingSurface, i32, i32)>,
     dragging: Option<(u8, f32, f32)>,
+    sliders: HashMap<u8, SliderView>,
     side: Vec<(u8, (f32, f32, f32, f32), ContainerVisual)>,
     side_hover: Option<u8>,
     side_scroll: f32,
@@ -500,6 +511,7 @@ fn create(comp: &Compositor) -> windows_core::Result<()> {
         regions: vec![],
         cache: HashMap::new(),
         dragging: None,
+        sliders: HashMap::new(),
         side: vec![],
         side_hover: None,
         side_scroll: 0.0,
@@ -1281,53 +1293,27 @@ impl Win {
                     self.region(lx, cy, inner * d, 34.0 * d, Action::ShowChoices(label));
                 }
                 RowDef::Slider(_, value, id) => {
-                    let (min, max, unit) = Self::spec(*id);
-                    let frac = ((*value as f32 - min) / (max - min)).clamp(0.0, 1.0);
-                    self.text_fit(
-                        c,
-                        &format!("{value}{unit}"),
-                        rx,
-                        y + m.label_y * d,
-                        60.0 * d,
-                        12.5,
-                        500,
-                        look.fg,
-                        0.7,
-                        2,
-                    );
                     let tx = lx + 8.0 * d;
                     let tw = (inner - 16.0) * d;
                     let ty = cy + 14.0 * d;
-                    let th = 5.0 * d;
-                    self.rect(c, tx, ty, tw, th, th / 2.0, col(look.fg, 50));
-                    self.rect(
-                        c,
-                        tx,
-                        ty,
-                        (tw * frac).max(th),
-                        th,
-                        th / 2.0,
-                        col(accent, 255),
-                    );
-                    let kx = (tx + tw * frac - 8.0 * d).clamp(tx - 3.0 * d, tx + tw - 13.0 * d);
-                    self.rect(
-                        c,
-                        kx - 1.0 * d,
-                        ty - 7.0 * d,
-                        18.0 * d,
-                        18.0 * d,
-                        9.0 * d,
-                        col([0, 0, 0], 45),
-                    );
-                    self.rect(
-                        c,
-                        kx,
-                        ty - 8.0 * d,
-                        16.0 * d,
-                        16.0 * d,
-                        8.0 * d,
-                        col([255, 255, 255], 255),
-                    );
+                    self.rect(c, tx, ty, tw, 5.0 * d, 2.5 * d, col(look.fg, 50));
+                    if let Ok(parent) = self.comp.CreateContainerVisual() {
+                        if c.Children()
+                            .and_then(|children| children.InsertAtTop(&parent))
+                            .is_ok()
+                        {
+                            let view = SliderView {
+                                parent,
+                                track: (tx, ty, tw),
+                                value_pos: (rx, y + m.label_y * d),
+                                color: look.fg,
+                                accent,
+                                value: *value,
+                            };
+                            self.draw_slider(*id, &view);
+                            self.sliders.insert(*id, view);
+                        }
+                    }
                     self.region(
                         tx - 6.0 * d,
                         cy,
@@ -2530,6 +2516,7 @@ impl Win {
             let _ = k.RemoveAll();
         }
         self.regions.clear();
+        self.sliders.clear();
         let d = self.dpi;
         let look = prefs::look(Role::Themed);
         let c = &content;
@@ -3034,10 +3021,76 @@ impl Win {
             .map(|r| r.a)
     }
 
-    fn slide(&self, id: u8, x: f32, sx: f32, sw: f32, save: bool) {
+    fn draw_slider(&mut self, id: u8, view: &SliderView) {
+        let d = self.dpi;
+        let (tx, ty, tw) = view.track;
+        let (rx, vy) = view.value_pos;
+        let (min, max, unit) = Self::spec(id);
+        let frac = ((f32::from(view.value) - min) / (max - min)).clamp(0.0, 1.0);
+        let c = &view.parent;
+        if let Ok(children) = c.Children() {
+            let _ = children.RemoveAll();
+        }
+        self.text_fit(
+            c,
+            &format!("{}{unit}", view.value),
+            rx,
+            vy,
+            60.0 * d,
+            12.5,
+            500,
+            view.color,
+            0.85,
+            2,
+        );
+        let th = 5.0 * d;
+        self.rect(
+            c,
+            tx,
+            ty,
+            (tw * frac).max(th),
+            th,
+            th / 2.0,
+            col(view.accent, 255),
+        );
+        let kx = (tx + tw * frac - 8.0 * d).clamp(tx - 3.0 * d, tx + tw - 13.0 * d);
+        self.rect(
+            c,
+            kx - d,
+            ty - 7.0 * d,
+            18.0 * d,
+            18.0 * d,
+            9.0 * d,
+            col([0, 0, 0], 45),
+        );
+        self.rect(
+            c,
+            kx,
+            ty - 8.0 * d,
+            16.0 * d,
+            16.0 * d,
+            8.0 * d,
+            col([255, 255, 255], 255),
+        );
+    }
+
+    fn slider_value(id: u8, x: f32, sx: f32, sw: f32) -> u8 {
         let (min, max, _) = Self::spec(id);
-        let v = (min + slider::value_at(x, sx, sw, false) * (max - min)).round() as u8;
-        prefs::update_with(save, |s| match id {
+        (min + slider::value_at(x, sx, sw, false) * (max - min)).round() as u8
+    }
+
+    fn preview_slider(&mut self, id: u8, x: f32, sx: f32, sw: f32) {
+        let value = Self::slider_value(id, x, sx, sw);
+        if let Some(view) = self.sliders.get_mut(&id).filter(|view| view.value != value) {
+            view.value = value;
+            let view = view.clone();
+            self.draw_slider(id, &view);
+        }
+    }
+
+    fn commit_slider(id: u8, x: f32, sx: f32, sw: f32) {
+        let v = Self::slider_value(id, x, sx, sw);
+        prefs::update(|s| match id {
             0 => s.blur = v,
             1 => s.transparency = v,
             2 => s.dock_round = v,
@@ -3168,8 +3221,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let started = with_win(|w| match w.hit(x, y) {
                 Some(Action::Slider(id, sx, sw)) => {
                     w.dragging = Some((id, sx, sw));
-                    w.slide(id, x, sx, sw, false);
-                    w.render();
+                    w.preview_slider(id, x, sx, sw);
                     true
                 }
                 Some(_) => {
@@ -3196,7 +3248,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     return;
                 }
                 if let Some((id, sx, sw)) = w.dragging {
-                    w.slide(id, x, sx, sw, false);
+                    w.preview_slider(id, x, sx, sw);
                     return;
                 }
                 let mut t = TRACKMOUSEEVENT {
@@ -3224,6 +3276,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSELEAVE => {
             with_win(|w| w.hover_side(None));
             LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with_win(|w| {
+                if w.dragging.take().is_some() {
+                    w.render();
+                }
+            });
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         crate::shortcuts::WM_CAPTURED => {
             with_win(|w| w.finish_shortcut(wp.0 as u16, lp.0 as u8));
@@ -3354,18 +3414,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 .flatten()
             } else {
                 let (x, y) = xy(lp);
+                let slider = with_win(|w| w.dragging.take()).flatten();
                 let _ = ReleaseCapture();
+                if let Some((id, sx, sw)) = slider {
+                    Win::commit_slider(id, x, sx, sw);
+                    return LRESULT(0);
+                }
                 if with_win(|w| w.side_drag.take().is_some()).unwrap_or(false) {
                     with_win(|w| w.render());
                     return LRESULT(0);
                 }
                 with_win(|w| {
                     let was_pressed = w.press.take().is_some();
-                    if let Some((id, sx, sw)) = w.dragging.take() {
-                        w.slide(id, x, sx, sw, true);
-                        w.render();
-                        return None;
-                    }
                     if was_pressed {
                         w.render();
                     }
@@ -3642,13 +3702,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             with_win(|w| w.render());
             LRESULT(0)
         }
-        WM_PREFS => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_POWERBROADCAST | WM_PREFS => {
+            let themed = prefs::look(Role::Themed);
             with_win(|w| {
+                if w.dragging.is_some() {
+                    return;
+                }
                 w.close_choices();
                 w.render();
-            });
-            let (themed, _) = (prefs::look(Role::Themed), ());
-            with_win(|w| {
                 let base = azr_ui::glass::GlassParams::dark((10.0, 10.0), 24.0 * w.dpi);
                 let _ = w
                     .popup
