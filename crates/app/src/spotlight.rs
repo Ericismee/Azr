@@ -1,3 +1,4 @@
+use crate::dock::menu::{self, Item as MenuItem, Menu};
 use crate::popup::Popup;
 use crate::{motion, paths, prefs};
 use azr_core::appcat::{self, Cat};
@@ -15,13 +16,13 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Color;
@@ -37,6 +38,7 @@ const WM_CLOSE_SPOT: u32 = WM_APP + 81;
 const WM_FILES: u32 = WM_APP + 84;
 const WM_THUMBS: u32 = WM_APP + 85;
 const WM_SPOT_ICONS: u32 = WM_APP + 88;
+const WM_APP_MENU_READY: u32 = WM_APP + 89;
 const WM_MOUSELEAVE_SPOT: u32 = 0x02A3;
 const T_MORPH: usize = 1;
 const T_REGION: usize = 2;
@@ -45,6 +47,7 @@ const T_FILE_QUERY: usize = 10;
 const T_ICON_REFRESH: usize = 11;
 const FILE_QUERY_DELAY_MS: u32 = 130;
 const COLS: usize = 5;
+const APP_GRID_BOTTOM_PAD: f32 = 16.0;
 const FTYPES: [(&str, &[&str]); 4] = [
     (
         "Images",
@@ -96,13 +99,35 @@ struct Row {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum AppGrid {
+    Recent,
+    Category(Cat),
+}
+
+impl AppGrid {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent apps",
+            Self::Category(cat) => cat.title(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GridSection {
+    title: &'static str,
+    range: std::ops::Range<usize>,
+    expanded_grid: Option<AppGrid>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum HitKind {
     Mode(Mode),
     Filter(Filter),
-    Cat(Option<Cat>),
+    AppGridBack,
+    OpenAppGrid(AppGrid),
     Row(usize),
     Cell(usize),
-    ShowMore(usize),
     More,
     MoreItem,
     CopyRow(usize),
@@ -115,6 +140,31 @@ enum Run {
     Open(String),
     Action(&'static str),
     Copy(String),
+    Admin(String),
+    Reveal(String),
+    Properties(String),
+    Native(launch::AppMenu, u32),
+}
+
+enum AppCommand {
+    Open,
+    Admin(String),
+    Reveal(String),
+    Properties(String),
+    Ise(String),
+    Native(u32),
+}
+
+struct PendingAppMenu {
+    receive: std::sync::mpsc::Receiver<launch::AppMenu>,
+}
+
+struct OpenAppMenu {
+    menu: Menu,
+    point: POINT,
+    row: Row,
+    actions: Vec<AppCommand>,
+    windows: Option<launch::AppMenu>,
 }
 
 struct Spot {
@@ -128,11 +178,14 @@ struct Spot {
     query: String,
     query_selected: bool,
     rows: Vec<Row>,
+    pending_app_menu: Option<PendingAppMenu>,
+    app_menu: Option<OpenAppMenu>,
     sel: usize,
     apps: Vec<App>,
     names: Vec<String>,
     app_usage: Vec<AppUsage>,
-    cat: Option<Cat>,
+    app_grid: Option<AppGrid>,
+    app_groups: HashMap<Cat, Vec<usize>>,
     filter: Option<Filter>,
     files: Vec<Hit>,
     files_gen: u64,
@@ -159,8 +212,7 @@ struct Spot {
     tracking: bool,
     clip: InsetClip,
     side: ContainerVisual,
-    sections: Vec<(String, std::ops::Range<usize>)>,
-    expanded: Vec<bool>,
+    sections: Vec<GridSection>,
     pscroll: f32,
     content_h: f32,
     view: (f32, f32),
@@ -403,7 +455,7 @@ fn toggle_mode_with_fullscreen(mode: Mode, allow_fullscreen: bool) {
     }
     let comp = CTL.with(|c| c.borrow().as_ref().map(|c| c.comp.clone()));
     let Some(comp) = comp else { return };
-    match create(&comp, mode) {
+    match create(&comp) {
         Ok(s) => {
             let prepared = started.elapsed();
             SPOT.with(|c| *c.borrow_mut() = Some(s));
@@ -450,7 +502,8 @@ pub fn close_for_fullscreen() {
 
 pub fn close() {
     let s = SPOT.with(|c| c.borrow_mut().take());
-    if let Some(s) = s {
+    if let Some(mut s) = s {
+        s.dismiss_app_menu();
         finish_closing();
         let root = s.popup.root().clone();
         let _ = crate::motion::scalar(&s.comp, &root, "Opacity", 1.0, 0.0, 90);
@@ -478,7 +531,12 @@ fn finish_closing() {
 }
 
 fn appearance() -> (azr_core::settings::Look, azr_ui::glass::Tier) {
-    let look = azr_core::settings::launcher_look(&prefs::get(), sys::apps_dark());
+    let mut look = prefs::look(prefs::Role::Dock);
+    // Launchpad and Quick Search use the original Dock-derived material.
+    look.tint[0] = look.solid[0];
+    if prefs::get().dock_surface == 1 {
+        look.rim = [65, 255, 255, 255];
+    }
     let c = sys::conditions();
     let tier = if !c.transparency || c.battery_saver || c.remote_session {
         azr_ui::glass::Tier::Solid
@@ -488,7 +546,7 @@ fn appearance() -> (azr_core::settings::Look, azr_ui::glass::Tier) {
     (look, tier)
 }
 
-fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
+fn create(comp: &Compositor) -> windows_core::Result<Box<Spot>> {
     let work = crate::popup::pointer_work_area();
     let screen = (work.right - work.left, work.bottom - work.top);
     let (look, tier) = appearance();
@@ -526,7 +584,6 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
     let apps = apps::snapshot();
     let names = apps.iter().map(|a| a.name.clone()).collect();
     let quick = model::parse_quick_keys(&std::fs::read_to_string(quick_file()).unwrap_or_default());
-    let _ = mode;
     let s = Box::new(Spot {
         popup,
         gfx,
@@ -538,11 +595,14 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         query: String::new(),
         query_selected: false,
         rows: vec![],
+        pending_app_menu: None,
+        app_menu: None,
         sel: 0,
         apps,
         names,
         app_usage: load_app_usage(),
-        cat: None,
+        app_grid: None,
+        app_groups: HashMap::new(),
         filter: None,
         files: vec![],
         files_gen: 0,
@@ -570,7 +630,6 @@ fn create(comp: &Compositor, mode: Mode) -> windows_core::Result<Box<Spot>> {
         clip,
         side,
         sections: vec![],
-        expanded: vec![],
         pscroll: 0.0,
         content_h: 0.0,
         view: (0.0, 0.0),
@@ -630,15 +689,13 @@ impl Spot {
     fn panel_h(&self) -> f32 {
         let (g, d) = (self.geo, self.dpi);
         if self.mode == Mode::Apps {
-            return if self.expanded.iter().any(|expanded| *expanded) {
-                (508.0 * d).min(g.max_h)
-            } else if self.query.trim().is_empty() {
-                (90.0 * d + self.sections.len().max(1) as f32 * 109.0 * d)
-                    .min(508.0 * d)
+            return if self.query.trim().is_empty() && self.app_grid.is_none() {
+                ((90.0 + self.sections.len().max(1) as f32 * 123.0) * d)
+                    .min(532.0 * d)
                     .min(g.max_h)
             } else {
                 let rows = self.rows.len().max(1).div_ceil(COLS).min(4);
-                ((95.0 + rows as f32 * 91.0) * d).min(g.max_h)
+                (g.h + rows as f32 * self.cell_h() + (APP_GRID_BOTTOM_PAD + 18.0) * d).min(g.max_h)
             };
         }
         if self.mode != Mode::Search {
@@ -737,6 +794,7 @@ impl Spot {
     }
 
     fn query_changed(&mut self) {
+        self.dismiss_app_menu();
         if matches!(self.mode, Mode::Search | Mode::Files) {
             self.request_files();
         }
@@ -745,12 +803,13 @@ impl Spot {
     }
 
     fn reset_state(&mut self, mode: Mode) {
+        self.dismiss_app_menu();
         self.mode = mode;
         self.query.clear();
         self.request_files();
         self.query_selected = false;
         self.sel = 0;
-        self.cat = None;
+        self.app_grid = None;
         self.filter = None;
         self.editing = None;
         self.edit_buf.clear();
@@ -872,7 +931,8 @@ impl Spot {
                 )
             })
             .collect();
-        let mut matches = search::rank_apps(
+        let alias = needle.to_lowercase();
+        let mut matches = search::rank_apps_with_aliases(
             needle,
             &self.names,
             max,
@@ -881,9 +941,10 @@ impl Spot {
                 if !app.listed {
                     0
                 } else {
-                    match appcat::guess(&app.name, &app.path) {
-                        appcat::Cat::System | appcat::Cat::Utility => 1,
-                        _ => 2,
+                    if app.is_system() {
+                        1
+                    } else {
+                        2
                     }
                 }
             },
@@ -895,6 +956,10 @@ impl Spot {
                     .get(azr_core::dock::items::key_of(&self.apps[i].path).as_str())
                     .copied()
                     .unwrap_or(0)
+            },
+            |i| {
+                let app = &self.apps[i];
+                app.listed && search::app_alias(&alias, &app.name, &app.path)
             },
         )
         .into_iter()
@@ -972,7 +1037,21 @@ impl Spot {
                     }
                 }
                 if f.is_none() || f == Some(Filter::Files) {
-                    for h in self.files.iter().take(if f.is_some() { 8 } else { 3 }) {
+                    for h in self
+                        .files
+                        .iter()
+                        .filter(|h| {
+                            f.is_some()
+                                || h.is_dir
+                                || !std::path::Path::new(&h.path)
+                                    .extension()
+                                    .is_some_and(|ext| {
+                                        ext.eq_ignore_ascii_case("exe")
+                                            || ext.eq_ignore_ascii_case("lnk")
+                                    })
+                        })
+                        .take(if f.is_some() { 8 } else { 3 })
+                    {
                         self.rows.push(Row {
                             kind: RKind::File,
                             title: h.name.clone(),
@@ -992,117 +1071,7 @@ impl Spot {
                 self.rows.truncate(9);
             }
             Mode::Apps if q.is_empty() => {
-                let push = |rows: &mut Vec<Row>,
-                            sections: &mut Vec<(String, std::ops::Range<usize>)>,
-                            title: String,
-                            idxs: Vec<usize>,
-                            apps: &[App]| {
-                    if idxs.is_empty() {
-                        return;
-                    }
-                    let start = rows.len();
-                    for i in idxs {
-                        rows.push(Row {
-                            kind: RKind::App,
-                            title: apps[i].name.clone(),
-                            sub: String::new(),
-                            path: apps[i].path.clone(),
-                        });
-                    }
-                    sections.push((title, start..rows.len()));
-                };
-                let (mut rows, mut sections) = (Vec::new(), Vec::new());
-                let usage = &self.app_usage;
-                let key = azr_core::dock::items::key_of;
-                let mut indexed = std::collections::HashSet::new();
-                let by_path: HashMap<_, _> = self
-                    .apps
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| (key(&a.path), i))
-                    .collect();
-                let mut recent = usage
-                    .iter()
-                    .filter_map(|entry| by_path.get(&entry.path).copied())
-                    .collect::<Vec<_>>();
-                let dock_recents = std::fs::read_to_string(paths::config_dir().join("recents.txt"))
-                    .unwrap_or_default();
-                for (path, name) in dock_recents
-                    .lines()
-                    .filter_map(|line| line.split_once('\t'))
-                {
-                    let matching = by_path.get(&key(path)).copied().or_else(|| {
-                        let mut same_name = self
-                            .apps
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, app)| app.name.eq_ignore_ascii_case(name.trim()));
-                        let first = same_name.next()?.0;
-                        same_name.next().is_none().then_some(first)
-                    });
-                    if let Some(i) = matching.filter(|i| !recent.contains(i)) {
-                        recent.push(i);
-                    }
-                }
-                recent.truncate(COLS);
-                let mut frequent = usage
-                    .iter()
-                    .filter(|entry| entry.count > 1)
-                    .collect::<Vec<_>>();
-                frequent.sort_by_key(|entry| {
-                    std::cmp::Reverse(u64::from(entry.count) + u64::from(entry.searches))
-                });
-                let frequent = frequent
-                    .into_iter()
-                    .filter_map(|entry| by_path.get(&entry.path).copied())
-                    .filter(|i| !recent.contains(i))
-                    .take(COLS)
-                    .collect::<Vec<_>>();
-                for (label, indices) in [("Recent apps", recent), ("Most used", frequent)] {
-                    let unique = indices.into_iter().filter(|i| indexed.insert(*i)).collect();
-                    push(
-                        &mut rows,
-                        &mut sections,
-                        prefs::tr(label).to_string(),
-                        unique,
-                        &self.apps,
-                    );
-                }
-                let mut installed = Vec::new();
-                let mut system = Vec::new();
-                let mut files = Vec::new();
-                for (i, app) in self
-                    .apps
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !indexed.contains(i))
-                {
-                    if !app.listed {
-                        files.push(i);
-                    } else if appcat::guess(&app.name, &app.path) == appcat::Cat::System {
-                        system.push(i);
-                    } else {
-                        installed.push(i);
-                    }
-                }
-                for (label, category) in [
-                    ("Installed apps", installed),
-                    ("System apps", system),
-                    ("Other executables", files),
-                ] {
-                    push(
-                        &mut rows,
-                        &mut sections,
-                        prefs::tr(label).to_string(),
-                        category,
-                        &self.apps,
-                    );
-                }
-                self.rows = rows;
-                self.sections = sections;
-                if self.expanded.len() != self.sections.len() {
-                    self.expanded = vec![false; self.sections.len()];
-                }
+                self.rebuild_app_groups();
             }
             Mode::Apps => {
                 for a in self.app_matches(&q, 200) {
@@ -1124,8 +1093,11 @@ impl Spot {
                         path: p,
                     });
                 }
-                self.sections = vec![(prefs::tr("Recents").to_string(), 0..self.rows.len())];
-                self.expanded = vec![true];
+                self.sections = vec![GridSection {
+                    title: "Recents",
+                    range: 0..self.rows.len(),
+                    expanded_grid: None,
+                }];
             }
             Mode::Files => {
                 for h in self.files.iter().filter(|h| of_type(&h.path, self.ftype)) {
@@ -1185,6 +1157,134 @@ impl Spot {
         }
     }
 
+    fn rebuild_app_groups(&mut self) {
+        let key = azr_core::dock::items::key_of;
+        let by_path: HashMap<_, _> = self
+            .apps
+            .iter()
+            .enumerate()
+            .map(|(i, app)| (key(&app.path), i))
+            .collect();
+        let mut usage_by_index = HashMap::new();
+        let mut recent = Vec::new();
+        for (order, entry) in self.app_usage.iter().enumerate() {
+            if let Some(&i) = by_path.get(&entry.path) {
+                usage_by_index.insert(i, (entry.count, entry.searches, order));
+                if !recent.contains(&i) {
+                    recent.push(i);
+                }
+            }
+        }
+        let dock_recents =
+            std::fs::read_to_string(paths::config_dir().join("recents.txt")).unwrap_or_default();
+        for (path, name) in dock_recents
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+        {
+            let idx = by_path.get(&key(path)).copied().or_else(|| {
+                let mut candidates = by_path
+                    .values()
+                    .copied()
+                    .filter(|&i| self.apps[i].name.eq_ignore_ascii_case(name.trim()));
+                let first = candidates.next()?;
+                candidates.next().is_none().then_some(first)
+            });
+            if let Some(i) = idx.filter(|i| !recent.contains(i)) {
+                recent.push(i);
+            }
+        }
+        let installed = |i: usize| self.apps[i].listed && !self.apps[i].is_system();
+        let mut ranked: Vec<_> = by_path.into_values().filter(|&i| installed(i)).collect();
+        ranked.sort_by_cached_key(|i| {
+            let (count, searches, order) =
+                usage_by_index.get(i).copied().unwrap_or((0, 0, usize::MAX));
+            (
+                std::cmp::Reverse((count, searches)),
+                order,
+                self.apps[*i].name.to_lowercase(),
+                *i,
+            )
+        });
+        let frequent: Vec<_> = ranked
+            .iter()
+            .copied()
+            .filter(|i| {
+                usage_by_index
+                    .get(i)
+                    .is_some_and(|(count, _, _)| *count > 1)
+                    && !recent.iter().take(COLS).any(|recent| recent == i)
+            })
+            .take(COLS)
+            .collect();
+        self.app_groups.clear();
+        for i in ranked {
+            let app = &self.apps[i];
+            let cat = match appcat::guess(&app.name, &app.path) {
+                Cat::System => Cat::Utility,
+                cat => cat,
+            };
+            self.app_groups.entry(cat).or_default().push(i);
+        }
+        if let Some(grid) = self.app_grid {
+            let indices = match grid {
+                AppGrid::Recent => recent.as_slice(),
+                AppGrid::Category(cat) => self.app_groups.get(&cat).map_or(&[][..], Vec::as_slice),
+            };
+            self.rows
+                .extend(indices.iter().map(|&i| app_row(&self.apps[i])));
+            return;
+        }
+        self.push_app_section(
+            AppGrid::Recent.title(),
+            Some(AppGrid::Recent),
+            recent.into_iter().take(COLS),
+        );
+        self.push_app_section("Most used", None, frequent.into_iter());
+        for cat in appcat::ALL {
+            if let Some(indices) = self.app_groups.get(&cat) {
+                let mut preview = [0; COLS];
+                let len = indices.len().min(COLS);
+                preview[..len].copy_from_slice(&indices[..len]);
+                let grid = AppGrid::Category(cat);
+                let expand = (indices.len() > COLS).then_some(grid);
+                self.push_app_section(grid.title(), expand, preview.into_iter().take(len));
+            }
+        }
+    }
+
+    fn push_app_section(
+        &mut self,
+        title: &'static str,
+        expanded_grid: Option<AppGrid>,
+        indices: impl Iterator<Item = usize>,
+    ) {
+        let start = self.rows.len();
+        self.rows.extend(indices.map(|i| app_row(&self.apps[i])));
+        if self.rows.len() > start {
+            self.sections.push(GridSection {
+                title,
+                range: start..self.rows.len(),
+                expanded_grid,
+            });
+        }
+    }
+
+    fn select_app_grid(&mut self, grid: Option<AppGrid>) {
+        self.app_grid = grid;
+        self.more_open = false;
+        self.rebuild_rows();
+        self.render();
+    }
+
+    fn file_query_enabled(&self) -> bool {
+        let minimum = match (self.mode, self.filter) {
+            (Mode::Search, None) => 3,
+            (Mode::Search, Some(Filter::Files)) | (Mode::Files, _) => 2,
+            _ => return false,
+        };
+        self.query.trim().chars().take(minimum).count() == minimum
+    }
+
     fn request_files(&mut self) {
         self.files_gen += 1;
         self.files_due = false;
@@ -1192,7 +1292,7 @@ impl Spot {
         unsafe {
             let hwnd = self.popup.hwnd;
             let _ = KillTimer(Some(hwnd), T_FILE_QUERY);
-            if self.query.trim().chars().count() >= 2 {
+            if self.file_query_enabled() {
                 SetTimer(Some(hwnd), T_FILE_QUERY, FILE_QUERY_DELAY_MS, None);
             }
         }
@@ -1203,10 +1303,10 @@ impl Spot {
             return;
         }
         self.files_due = false;
-        let query = self.query.trim().to_owned();
-        if query.chars().count() < 2 {
+        if !self.file_query_enabled() {
             return;
         }
+        let query = self.query.trim().to_owned();
         self.files_running = true;
         let gen = self.files_gen;
         let shared = self.shared_files.clone();
@@ -1267,7 +1367,7 @@ impl Spot {
             cy - h as f32 / 2.0,
             w as f32,
             h as f32,
-            op.max(0.85),
+            op,
         );
         w as f32
     }
@@ -1408,7 +1508,7 @@ impl Spot {
         let plates = prefs::get().dock_plates;
         if !icons::is_themed(path) {
             if plates && b.w == b.h {
-                b.bgra = azr_core::iconplate::plate(&b.bgra, b.w);
+                b.bgra = azr_core::iconplate::plate_for_launcher(&b.bgra, b.w);
             }
             let p = prefs::get();
             b.bgra = azr_core::iconplate::style_icon_v(
@@ -1525,7 +1625,6 @@ impl Spot {
     fn glass_circle(&self, parent: &ContainerVisual, r: Rect) -> Option<GlassPanel> {
         let base = GlassParams::dark((r.2, r.3), r.2 / 2.0);
         let p = GlassPanel::new(&self.comp, parent, prefs::apply(base, &self.look())).ok()?;
-        let _ = p.set_tier(self.appearance.1);
         let _ = p.set_rect(r.0, r.1, r.2, r.3);
         let _ = p.set_radius(r.2 / 2.0);
         Some(p)
@@ -1749,14 +1848,38 @@ impl Spot {
         let (w, ph) = (t.2, t.3);
 
         let cy = g.h / 2.0;
-        self.mode_icon(&body, self.mode, 28.0 * d, cy, 21.0 * d, fg, 0.8);
+        let category = self
+            .app_grid
+            .filter(|_| self.mode == Mode::Apps && self.query.is_empty());
+        if category.is_some() {
+            let back = (12.0 * d, cy - 16.0 * d, 32.0 * d, 32.0 * d);
+            self.rect(
+                &body,
+                back,
+                12.0 * d,
+                Color {
+                    A: 25,
+                    R: fg[0],
+                    G: fg[1],
+                    B: fg[2],
+                },
+            );
+            self.glyph(&body, "\u{E72B}", 28.0 * d, cy, 16.0 * d, fg, 1.0);
+            self.hits.push((back, HitKind::AppGridBack));
+        } else {
+            self.mode_icon(&body, self.mode, 28.0 * d, cy, 21.0 * d, fg, 0.8);
+        }
         let px = (21.0 * d).round() as i32;
         let tx = 52.0 * d;
         let right_pad = 70.0 * d;
         if self.query.is_empty() {
             self.text(
                 &body,
-                prefs::tr(self.mode.title()),
+                prefs::tr(
+                    category
+                        .map(AppGrid::title)
+                        .unwrap_or_else(|| self.mode.title()),
+                ),
                 tx,
                 cy,
                 px,
@@ -1812,7 +1935,7 @@ impl Spot {
                 );
             }
         }
-        let has_more = matches!(self.mode, Mode::Apps | Mode::Files | Mode::Clipboard);
+        let has_more = matches!(self.mode, Mode::Files | Mode::Clipboard);
         if self.mode == Mode::Search {
             if let Some(row) = self.rows.get(self.sel).cloned() {
                 if matches!(row.kind, RKind::App | RKind::File) {
@@ -1922,15 +2045,23 @@ impl Spot {
             return;
         };
         let _ = area.SetSize(Vector2 { X: w, Y: ph });
+        let bottom = if self.mode == Mode::Apps {
+            ph - APP_GRID_BOTTOM_PAD * d
+        } else {
+            ph
+        };
         if let Ok(ac) = self.comp.CreateInsetClip() {
             let _ = ac.SetTopInset(top);
+            let _ = ac.SetBottomInset(ph - bottom);
             let _ = area.SetClip(&ac);
         }
         let _ = body.Children().and_then(|k| k.InsertAtTop(&area));
         let empty_q = self.query.trim().is_empty();
         match self.mode {
-            Mode::Apps if empty_q => self.draw_sections(&area, w, top, ph, fg, false),
-            Mode::Apps => self.draw_grid(&area, w, top, ph, fg),
+            Mode::Apps if empty_q && self.app_grid.is_none() => {
+                self.draw_sections(&area, w, top, bottom, fg, false)
+            }
+            Mode::Apps => self.draw_grid(&area, w, top, bottom, fg),
             Mode::Files if empty_q => self.draw_sections(&area, w, top, ph, fg, true),
             _ => self.draw_rows(&area, w, top, 54.0 * d, ph, fg),
         }
@@ -1938,11 +2069,6 @@ impl Spot {
         if self.more_open && has_more {
             let label = match self.mode {
                 Mode::Clipboard => prefs::tr("Clear History"),
-                Mode::Apps => prefs::tr(if self.expanded.iter().all(|e| *e) {
-                    "Collapse All"
-                } else {
-                    "Show All"
-                }),
                 _ => prefs::tr("Open Recent Folder"),
             };
             let mpx = (13.0 * d).round() as i32;
@@ -1982,7 +2108,6 @@ impl Spot {
         thumbs: bool,
     ) {
         let d = self.dpi;
-        let cw = (w - 32.0 * d) / COLS as f32;
         let (icon, ch) = if thumbs {
             (80.0 * d, 124.0 * d)
         } else {
@@ -2014,39 +2139,39 @@ impl Spot {
         let vis = |y0: f32, h: f32| y0 + h > top && y0 < ph;
         let mut y = top + 4.0 * d - self.pscroll;
         let secs = self.sections.clone();
-        for (si, (title, range)) in secs.iter().enumerate() {
-            let expanded = self.expanded.get(si).copied().unwrap_or(false);
-            let total = range.len();
-            let shown = if expanded { total } else { total.min(COLS) };
+        for (
+            si,
+            GridSection {
+                title,
+                range,
+                expanded_grid,
+            },
+        ) in secs.iter().enumerate()
+        {
+            let shown = range.len();
+            let cw = (w - 32.0 * d) / COLS as f32;
             if y >= top && vis(y, hh) {
                 self.text(
                     area,
-                    title,
+                    prefs::tr(title),
                     18.0 * d,
                     y + hh / 2.0,
                     (13.0 * d).round() as i32,
                     600,
                     fg,
-                    0.62,
+                    if thumbs { 0.62 } else { 1.0 },
                     w * 0.6,
                 );
-                if total > COLS && !thumbs {
-                    let label = prefs::tr(if expanded { "Show Less" } else { "Show More" });
-                    let lpx = (12.5 * d).round() as i32;
-                    let lw = self.text_w(label, lpx, 500);
-                    let r: Rect = (w - lw - 24.0 * d, y + 4.0 * d, lw + 8.0 * d, hh - 8.0 * d);
-                    self.text(
-                        area,
-                        label,
-                        r.0 + 4.0 * d,
-                        y + hh / 2.0,
-                        lpx,
-                        500,
-                        fg,
-                        0.55,
-                        lw + 4.0 * d,
-                    );
-                    self.hits.push((r, HitKind::ShowMore(si)));
+                if let Some(grid) = expanded_grid {
+                    let label = prefs::tr("Show More");
+                    let px = (12.0 * d).round() as i32;
+                    let width = self.text_w(label, px, 500);
+                    let x = w - width - 22.0 * d;
+                    self.text(area, label, x, y + hh / 2.0, px, 500, fg, 0.85, width);
+                    self.hits.push((
+                        (x - 6.0 * d, y, width + 12.0 * d, hh),
+                        HitKind::OpenAppGrid(*grid),
+                    ));
                 }
             }
             y += hh;
@@ -2109,20 +2234,17 @@ impl Spot {
                     }
                 } else if let Some(s) = self.icon_surface(&row.path, (icon * 1.6) as i32) {
                     self.sprite(area, &s, cx - icon / 2.0, iy, icon, icon, 1.0);
+                } else {
+                    self.mode_icon(area, Mode::Apps, cx, iy + icon / 2.0, icon * 0.48, fg, 0.75);
                 }
                 let lpx = (12.0 * d).round() as i32;
+
                 if let Some((label, width, height)) =
-                    self.text_surface(&row.title, lpx, 400, fg, cw - 10.0 * d)
+                    self.text_surface(&row.title, lpx, 400, fg, cw - 14.0 * d)
                 {
-                    self.sprite(
-                        area,
-                        &label,
-                        cx - width as f32 / 2.0,
-                        iy + icon + 13.0 * d - height as f32 / 2.0,
-                        width as f32,
-                        height as f32,
-                        0.92,
-                    );
+                    let x = cx - width as f32 / 2.0;
+                    let y = iy + icon + 13.0 * d - height as f32 / 2.0;
+                    self.sprite(area, &label, x, y, width as f32, height as f32, 0.92);
                 }
                 self.hits
                     .push(((cx - cw / 2.0, y0, cw, ch), HitKind::Cell(idx)));
@@ -2221,21 +2343,25 @@ impl Spot {
                 }
                 if let Some(s) = self.icon_surface(&row.path, (icon * 1.6) as i32) {
                     self.sprite(content, &s, cx - icon / 2.0, cy0 + 8.0 * d, icon, icon, 1.0);
+                } else {
+                    self.mode_icon(
+                        content,
+                        Mode::Apps,
+                        cx,
+                        cy0 + 8.0 * d + icon / 2.0,
+                        icon * 0.48,
+                        fg,
+                        0.75,
+                    );
                 }
-                let lw = self
-                    .text_w(&row.title, (13.0 * d).round() as i32, 400)
-                    .min(cw - 10.0 * d);
-                self.text(
-                    content,
-                    &row.title,
-                    cx - lw / 2.0,
-                    cy0 + 8.0 * d + icon + 14.0 * d,
-                    (13.0 * d).round() as i32,
-                    400,
-                    fg,
-                    0.95,
-                    cw - 10.0 * d,
-                );
+                let lpx = (13.0 * d).round() as i32;
+                if let Some((label, width, height)) =
+                    self.text_surface(&row.title, lpx, 400, fg, cw - 14.0 * d)
+                {
+                    let x = cx - width as f32 / 2.0;
+                    let y = cy0 + 8.0 * d + icon + 14.0 * d - height as f32 / 2.0;
+                    self.sprite(content, &label, x, y, width as f32, height as f32, 1.0);
+                }
                 self.hits
                     .push(((cx - cw / 2.0, cy0, cw, ch), HitKind::Cell(idx)));
             }
@@ -2438,7 +2564,7 @@ impl Spot {
                 - if matches!(row.kind, RKind::Clip) {
                     64.0 * d
                 } else {
-                    150.0 * d
+                    28.0 * d
                 };
             self.text(
                 area,
@@ -2464,16 +2590,8 @@ impl Spot {
                     max_w,
                 );
             }
-            if let RKind::Action(ai) = row.kind {
-                let key = model::key_of(&ACTIONS[ai], &self.quick).to_string();
-                let editing = self.editing == Some(ai);
-                let label = if editing {
-                    format!("{}|", self.edit_buf)
-                } else if key.is_empty() {
-                    prefs::tr("Add quick keys").to_string()
-                } else {
-                    key
-                };
+            if matches!(row.kind, RKind::Action(ai) if self.editing == Some(ai)) {
+                let label = format!("{}|", self.edit_buf);
                 let cpx = (12.0 * d).round() as i32;
                 let cw = self.text_w(&label, cpx, 500) + 18.0 * d;
                 let r: Rect = (w - cw - 24.0 * d, icy - 11.0 * d, cw, 22.0 * d);
@@ -2482,7 +2600,7 @@ impl Spot {
                     r,
                     6.0 * d,
                     Color {
-                        A: if editing { 80 } else { 36 },
+                        A: 80,
                         R: fg[0],
                         G: fg[1],
                         B: fg[2],
@@ -2511,6 +2629,177 @@ impl Spot {
         }
     }
 
+    fn dismiss_app_menu(&mut self) -> bool {
+        let open = self.app_menu.take().is_some();
+        self.pending_app_menu.take().is_some() || open
+    }
+
+    fn request_app_menu(&mut self, x: f32, y: f32) {
+        self.dismiss_app_menu();
+        let Some(idx) = self.hits.iter().find_map(|(rect, kind)| match kind {
+            HitKind::Row(i) | HitKind::Cell(i) if hit(*rect, x, y) => Some(*i),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(row) = self.rows.get(idx).filter(|r| r.kind == RKind::App).cloned() else {
+            return;
+        };
+        self.sel = idx;
+        let mut point = POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        };
+        let hwnd = self.popup.hwnd;
+        if !unsafe { ClientToScreen(hwnd, &mut point) }.as_bool() {
+            return;
+        }
+        let Ok(mut menu) = Menu::new(&self.comp, hwnd, self.dpi, self.screen, self.appearance.1)
+        else {
+            return;
+        };
+        menu.set_work_area(crate::popup::work_area_at(point));
+        menu.set_card(Some(menu::Card {
+            radius: 16.0,
+            pad: 8.0,
+            min_w: 240.0,
+        }));
+        let items = vec![
+            MenuItem::heading(&row.title),
+            MenuItem::action(1, prefs::tr("Open"), true).with_sym(Some(Sym::Play)),
+        ];
+        if menu
+            .show_below(&self.comp, &self.gfx, items, point.x, point.y)
+            .is_err()
+        {
+            return;
+        }
+        let path = row.path.clone();
+        self.app_menu = Some(OpenAppMenu {
+            menu,
+            point,
+            row,
+            actions: vec![AppCommand::Open],
+            windows: None,
+        });
+        let (send, receive) = std::sync::mpsc::channel();
+        self.pending_app_menu = Some(PendingAppMenu { receive });
+        let owner = hwnd.0 as isize;
+        launch::app_menu(path, owner, move |result| {
+            if send.send(result).is_ok() {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(owner as *mut _)),
+                        WM_APP_MENU_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+
+    fn show_app_menu(&mut self) {
+        let Some(pending) = self.pending_app_menu.as_ref() else {
+            return;
+        };
+        let Ok(windows) = pending.receive.try_recv() else {
+            return;
+        };
+        self.pending_app_menu = None;
+        let Some(open) = self.app_menu.as_mut() else {
+            return;
+        };
+        let mut items = vec![MenuItem::heading(&open.row.title)];
+        let mut actions = Vec::new();
+        let mut item = |action, label: &str, symbol| {
+            actions.push(action);
+            items.push(MenuItem::action(actions.len(), label, true).with_sym(symbol));
+        };
+        item(AppCommand::Open, prefs::tr("Open"), Some(Sym::Play));
+        if let Some(exe) = &windows.executable {
+            if !windows.actions.iter().any(|(_, _, verb)| verb == "runas") {
+                item(
+                    AppCommand::Admin(exe.clone()),
+                    prefs::tr("Run as administrator"),
+                    Some(Sym::Lock),
+                );
+            }
+            if !windows
+                .actions
+                .iter()
+                .any(|(_, _, verb)| verb == "opencontaining")
+            {
+                item(
+                    AppCommand::Reveal(exe.clone()),
+                    prefs::tr("Open file location"),
+                    Some(Sym::Folder),
+                );
+            }
+            if let Some(ise) = launch::powershell_ise_for(exe) {
+                item(
+                    AppCommand::Ise(ise.clone()),
+                    "Windows PowerShell ISE 5.1",
+                    Some(Sym::Activity),
+                );
+                item(
+                    AppCommand::Admin(ise),
+                    prefs::tr("Run ISE as administrator"),
+                    Some(Sym::Lock),
+                );
+            }
+        }
+        for (id, label, verb) in windows.actions.iter().take(9) {
+            let (label, icon) = match verb.as_str() {
+                "runas" => (prefs::tr("Run as administrator"), Sym::Lock),
+                "runasuser" => (label.as_str(), Sym::Lock),
+                "opencontaining" | "explore" => (label.as_str(), Sym::Folder),
+                "taskbarpin" | "startpin" => (label.as_str(), Sym::Plus),
+                "taskbarunpin" | "startunpin" => (label.as_str(), Sym::Minus),
+                "opennew" | "opennewwindow" => (label.as_str(), Sym::Windows),
+                _ => (label.as_str(), Sym::Info),
+            };
+            item(AppCommand::Native(*id), label, Some(icon));
+        }
+        if let Some(exe) = &windows.executable {
+            item(
+                AppCommand::Properties(exe.clone()),
+                prefs::tr("Properties"),
+                Some(Sym::Info),
+            );
+        }
+        if open
+            .menu
+            .show_below(&self.comp, &self.gfx, items, open.point.x, open.point.y)
+            .is_ok()
+        {
+            open.actions = actions;
+            open.windows = Some(windows);
+        }
+    }
+
+    fn pick_app_menu(&mut self, id: usize) -> Run {
+        let Some(open) = self.app_menu.take() else {
+            return Run::Nothing;
+        };
+        let Some(action) = id
+            .checked_sub(1)
+            .and_then(|i| open.actions.into_iter().nth(i))
+        else {
+            return Run::Nothing;
+        };
+        match action {
+            AppCommand::Open => Run::App(open.row.path, !self.query.trim().is_empty()),
+            AppCommand::Admin(path) => Run::Admin(path),
+            AppCommand::Reveal(path) => Run::Reveal(path),
+            AppCommand::Properties(path) => Run::Properties(path),
+            AppCommand::Ise(path) => Run::Open(path),
+            AppCommand::Native(id) => open
+                .windows
+                .map_or(Run::Nothing, |menu| Run::Native(menu, id)),
+        }
+    }
+
     fn take_run(&mut self) -> Run {
         let Some(r) = self.rows.get(self.sel).cloned() else {
             return Run::Nothing;
@@ -2531,13 +2820,26 @@ impl Spot {
         }
         let empty_q = self.query.trim().is_empty();
         if self.mode == Mode::Apps || (self.mode == Mode::Files && empty_q) {
-            let vis: Vec<usize> = self.cell_y.iter().map(|c| c.0).collect();
-            if vis.is_empty() {
+            let lines: Vec<_> = self.cell_y.chunk_by(|a, b| a.1 == b.1).collect();
+            let (row, col) = lines
+                .iter()
+                .enumerate()
+                .find_map(|(row, cells)| {
+                    cells
+                        .iter()
+                        .position(|cell| cell.0 == self.sel)
+                        .map(|col| (row, col))
+                })
+                .unwrap_or_default();
+            if lines.is_empty() {
                 return;
             }
-            let pos = vis.iter().position(|&i| i == self.sel).unwrap_or(0) as i32;
-            let np = (pos + dx + dy * COLS as i32).clamp(0, vis.len() as i32 - 1) as usize;
-            self.sel = vis[np];
+            if dy == 0 {
+                self.sel = (self.sel as i32 + dx).clamp(0, n as i32 - 1) as usize;
+            } else {
+                let next = (row as i32 + dy).clamp(0, lines.len() as i32 - 1) as usize;
+                self.sel = lines[next][col.min(lines[next].len() - 1)].0;
+            }
         } else {
             let step = if dy != 0 { dy } else { dx };
             self.sel = ((self.sel as i32 + step).rem_euclid(n as i32)) as usize;
@@ -2583,6 +2885,14 @@ impl Spot {
     }
 }
 
+fn app_row(app: &App) -> Row {
+    Row {
+        kind: RKind::App,
+        title: app.name.clone(),
+        sub: String::new(),
+        path: app.path.clone(),
+    }
+}
 fn clip_time(at: i64) -> String {
     let now_local = time::local_now();
     let now_secs = (now_local.hour * 3600 + now_local.minute * 60 + now_local.second) as i64;
@@ -2699,6 +3009,10 @@ fn perform(r: Run) {
         Run::Open(p) => launch::open(&p),
         Run::App(p, from_search) => open_app_with_usage(&p, from_search),
         Run::Action(id) => run_action(id),
+        Run::Admin(path) => launch::run_as_administrator(&path),
+        Run::Reveal(path) => launch::run("explorer.exe", &format!(r#"/select,"{path}""#)),
+        Run::Properties(path) => launch::file_properties(&path),
+        Run::Native(menu, id) => menu.invoke(id),
         Run::Copy(t) => {
             clipboard::copy_text(&t);
         }
@@ -2860,6 +3174,9 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             if vk == VK_ESCAPE.0 {
                 let handled = with_spot(|s| {
+                    if s.dismiss_app_menu() {
+                        return true;
+                    }
                     if s.editing.is_some() {
                         s.finish_edit_key(false);
                         return true;
@@ -2870,6 +3187,10 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         s.request_files();
                         s.rebuild_rows();
                         s.render();
+                        return true;
+                    }
+                    if s.app_grid.is_some() && s.mode == Mode::Apps {
+                        s.select_app_grid(None);
                         return true;
                     }
                     if s.mode != Mode::Search {
@@ -2902,6 +3223,15 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 with_spot(|s| {
                     if s.mode == Mode::Actions || s.mode == Mode::Search {
                         s.start_edit_key();
+                    } else if s.mode == Mode::Apps && s.app_grid.is_none() {
+                        let grid = s
+                            .sections
+                            .iter()
+                            .find(|section| section.range.contains(&s.sel))
+                            .and_then(|section| section.expanded_grid);
+                        if let Some(grid) = grid {
+                            s.select_app_grid(Some(grid));
+                        }
                     }
                 });
             } else if vk == VK_DOWN.0 || vk == VK_UP.0 || vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
@@ -2936,6 +3266,7 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_MOUSEWHEEL => {
             let delta = (wp.0 >> 16) as i16;
             with_spot(|s| {
+                s.dismiss_app_menu();
                 if s.compact() {
                     return;
                 }
@@ -3024,9 +3355,31 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
+        WM_RBUTTONUP => {
+            let (x, y) = ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32);
+            with_spot(|s| s.request_app_menu(x, y));
+            LRESULT(0)
+        }
+        WM_APP_MENU_READY => {
+            with_spot(Spot::show_app_menu);
+            LRESULT(0)
+        }
+        menu::MENU_CLOSE => {
+            with_spot(Spot::dismiss_app_menu);
+            LRESULT(0)
+        }
+        menu::MENU_PICK => {
+            let run = with_spot(|s| s.pick_app_menu(wp.0)).unwrap_or(Run::Nothing);
+            if !matches!(run, Run::Nothing) {
+                close();
+                perform(run);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let (x, y) = ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32);
             let run = with_spot(|s| {
+                s.dismiss_app_menu();
                 let Some(k) = s.hits.iter().find(|(r, _)| hit(*r, x, y)).map(|(_, k)| *k) else {
                     return Run::Nothing;
                 };
@@ -3036,27 +3389,26 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         Run::Nothing
                     }
                     HitKind::Filter(f) => {
+                        let was_searching_files = s.file_query_enabled();
                         s.filter = if s.filter == Some(f) { None } else { Some(f) };
+                        if was_searching_files != s.file_query_enabled() {
+                            s.request_files();
+                        }
                         s.rebuild_rows();
                         s.render();
                         Run::Nothing
                     }
-                    HitKind::Cat(c) => {
-                        s.cat = c;
-                        s.rebuild_rows();
-                        s.render();
+                    HitKind::OpenAppGrid(grid) => {
+                        s.select_app_grid(Some(grid));
+                        Run::Nothing
+                    }
+                    HitKind::AppGridBack => {
+                        s.select_app_grid(None);
                         Run::Nothing
                     }
                     HitKind::Row(i) | HitKind::Cell(i) => {
                         s.sel = i;
                         s.take_run()
-                    }
-                    HitKind::ShowMore(si) => {
-                        if let Some(e) = s.expanded.get_mut(si) {
-                            *e = !*e;
-                        }
-                        s.render();
-                        Run::Nothing
                     }
                     HitKind::More => {
                         s.more_open = !s.more_open;
@@ -3069,14 +3421,6 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                             Mode::Clipboard => {
                                 clipboard::clear();
                                 s.rebuild_rows();
-                                s.render();
-                                Run::Nothing
-                            }
-                            Mode::Apps => {
-                                let all = s.expanded.iter().all(|e| *e);
-                                for e in s.expanded.iter_mut() {
-                                    *e = !all;
-                                }
                                 s.render();
                                 Run::Nothing
                             }

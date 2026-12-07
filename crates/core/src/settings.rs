@@ -1093,21 +1093,6 @@ pub fn look(s: &Settings, system_dark: bool, material: Material) -> Look {
     }
 }
 
-/// Reading surfaces keep their own material and a contrast floor even when
-/// the compact Dock is configured to use a nearly clear background.
-pub fn launcher_look(s: &Settings, system_dark: bool) -> Look {
-    let mut look = look(s, system_dark, Material::Glass);
-    let transparency = s.transparency.min(100) as f32 / 100.0;
-    let alpha = lerp(232.0, 185.0, transparency).round() as u8;
-    let tint = if look.dark {
-        [18, 21, 30]
-    } else {
-        [245, 247, 252]
-    };
-    look.tint = [alpha, tint[0], tint[1], tint[2]];
-    look
-}
-
 pub fn bar_look(s: &Settings, system_dark: bool) -> Look {
     let mut t = s.clone();
     match s.menubar_style {
@@ -1126,43 +1111,6 @@ pub fn bar_look(s: &Settings, system_dark: bool) -> Look {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn launcher_text_stays_readable_on_opposite_backdrops() {
-        fn luminance(rgb: [f32; 3]) -> f32 {
-            rgb.into_iter()
-                .zip([0.2126, 0.7152, 0.0722])
-                .map(|(v, w)| {
-                    let linear = if v <= 0.04045 {
-                        v / 12.92
-                    } else {
-                        ((v + 0.055) / 1.055).powf(2.4)
-                    };
-                    w * linear
-                })
-                .sum()
-        }
-        for dark in [false, true] {
-            let prefs = Settings {
-                transparency: 100,
-                dock_opacity: 0,
-                dock_surface: 2,
-                refraction: true,
-                ..Settings::default()
-            };
-            let look = launcher_look(&prefs, dark);
-            assert_eq!(look.dark, dark);
-            assert!(look.liquify);
-            let a = f32::from(look.tint[0]) / 255.0;
-            let backdrop = if dark { 1.0 } else { 0.0 };
-            let bg = [look.tint[1], look.tint[2], look.tint[3]]
-                .map(|v| f32::from(v) / 255.0 * a + backdrop * (1.0 - a));
-            let text = std::array::from_fn(|i| f32::from(look.fg[i]) / 255.0 * 0.85 + bg[i] * 0.15);
-            let (bg, text) = (luminance(bg), luminance(text));
-            let ratio = (bg.max(text) + 0.05) / (bg.min(text) + 0.05);
-            assert!(ratio >= 4.5, "{ratio} for dark={dark}");
-        }
-    }
-
     #[test]
     fn power_confirmation_defaults_on_and_persists_quick_mode() {
         assert!(!Settings::parse("").quick_power_actions);
@@ -1474,7 +1422,12 @@ pub fn dock_look(s: &Settings, system_dark: bool) -> Look {
     let mut look = look(s, system_dark, s.dock_material);
     let opacity = (s.dock_opacity.min(100) as f32 * 2.55).round() as u8;
     let blur = s.dock_blur.min(100) as f32 / 100.0;
-    look.tint[0] = opacity;
+    // Ease the tint on glass and blur, while preserving the fully opaque endpoint.
+    look.tint[0] = if opacity == 255 {
+        opacity
+    } else {
+        opacity - opacity / 12
+    };
     look.solid[0] = opacity;
     match s.dock_surface.min(3) {
         0 => {
@@ -1487,7 +1440,7 @@ pub fn dock_look(s: &Settings, system_dark: bool) -> Look {
         1 => {
             look.blur_sigma = 8.0 + 28.0 * blur;
             look.saturation = 1.1;
-            look.rim = [65, 255, 255, 255];
+            look.rim = [82, 255, 255, 255];
             look.highlight = 0.2;
             look.liquify = false;
         }

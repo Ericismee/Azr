@@ -86,3 +86,19 @@ fn translucent_icon_plate_keeps_premultiplied_alpha() {
     }
     assert_eq!(iconplate::round_icon(&[], 0, 0), Vec::<u8>::new());
 }
+
+#[test]
+fn translucent_dock_eases_tint_without_changing_the_solid_endpoint() {
+    for dock_surface in [0, 1] {
+        let mut s = Settings {
+            dock_surface,
+            dock_opacity: 40,
+            ..Settings::default()
+        };
+        let glass = settings::dock_look(&s, true);
+        assert!((90..102).contains(&glass.tint[0]));
+        assert_eq!(glass.solid[0], 102);
+        s.dock_opacity = 100;
+        assert_eq!(settings::dock_look(&s, true).tint[0], 255);
+    }
+}

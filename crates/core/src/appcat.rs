@@ -1,17 +1,23 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cat {
     Productivity,
     Creative,
     Entertainment,
     Utility,
     System,
+    Developer,
+    Accessibility,
+    Other,
 }
 
-pub const ALL: [Cat; 5] = [
+pub const ALL: [Cat; 8] = [
     Cat::Productivity,
+    Cat::Utility,
+    Cat::Developer,
     Cat::Creative,
     Cat::Entertainment,
-    Cat::Utility,
+    Cat::Accessibility,
+    Cat::Other,
     Cat::System,
 ];
 
@@ -23,6 +29,9 @@ impl Cat {
             Cat::Entertainment => "Entertainment",
             Cat::Utility => "Utilities",
             Cat::System => "System",
+            Cat::Developer => "Developer tools",
+            Cat::Accessibility => "Accessibility",
+            Cat::Other => "Other apps",
         }
     }
 }
@@ -126,8 +135,6 @@ const PRODUCTIVITY: &[&str] = &[
     "sticky",
     "libreoffice",
     "obsidian",
-    "visual studio",
-    "code",
     "browser",
     "chrome",
     "edge",
@@ -149,7 +156,44 @@ fn has(name: &str, list: &[&str]) -> bool {
 pub fn guess(name: &str, path: &str) -> Cat {
     let n = name.to_lowercase();
     let p = path.to_lowercase().replace(char::from(92u8), "/");
-    let both = format!("{n} {p}");
+    if has(
+        &n,
+        &[
+            "accessibility",
+            "magnifier",
+            "narrator",
+            "on-screen keyboard",
+            "voice access",
+            "live captions",
+        ],
+    ) {
+        return Cat::Accessibility;
+    }
+    if has(
+        &n,
+        &[
+            "visual studio",
+            "android studio",
+            "jetbrains",
+            "intellij",
+            "pycharm",
+            "vscode",
+            "git bash",
+            "github desktop",
+            "docker",
+            "postman",
+            "terminal",
+            "powershell",
+            "command prompt",
+            "dev home",
+            "eclipse ide",
+            "antigravity",
+            "xcode",
+            "pgadmin",
+        ],
+    ) {
+        return Cat::Developer;
+    }
     if has(&n, SYSTEM)
         || p.contains("/windows/system32/")
             && !n.contains("notepad")
@@ -167,8 +211,27 @@ pub fn guess(name: &str, path: &str) -> Cat {
     if has(&n, PRODUCTIVITY) {
         return Cat::Productivity;
     }
-    let _ = both;
-    Cat::Utility
+    if has(
+        &n,
+        &[
+            "7-zip",
+            "winrar",
+            "calculator",
+            "file explorer",
+            "clipboard",
+            "powertoys",
+            "evkey",
+            "unikey",
+            "realtek",
+            "amd software",
+            "nvidia",
+            "battery",
+            "printer",
+        ],
+    ) {
+        return Cat::Utility;
+    }
+    Cat::Other
 }
 
 #[cfg(test)]
@@ -194,4 +257,13 @@ mod tests {
             assert!(!c.title().is_empty());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn distinguishes_developer_accessibility_and_unclassified_apps() {
+    assert_eq!(guess("Visual Studio Code", "").title(), "Developer tools");
+    assert_eq!(guess("On-Screen Keyboard", "").title(), "Accessibility");
+    assert_eq!(guess("Zalo", "").title(), "Other apps");
+    assert_eq!(guess("7-Zip File Manager", "").title(), "Utilities");
 }

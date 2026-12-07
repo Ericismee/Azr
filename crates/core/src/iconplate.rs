@@ -254,6 +254,24 @@ pub fn style_icon_v(
 }
 
 pub fn plate(bgra: &[u8], n: u32) -> Vec<u8> {
+    plate_with_tone(bgra, n, false)
+}
+
+/// A white symbol on a transparent icon needs a darker plate.
+pub fn plate_for_launcher(bgra: &[u8], n: u32) -> Vec<u8> {
+    let (light, painted) = bgra.chunks_exact(4).filter(|px| px[3] >= 160).fold(
+        (0usize, 0usize),
+        |(light, painted), px| {
+            let near_white = px[..3]
+                .iter()
+                .all(|&channel| u16::from(channel) * 100 >= u16::from(px[3]) * 84);
+            (light + usize::from(near_white), painted + 1)
+        },
+    );
+    plate_with_tone(bgra, n, painted > 0 && light * 10 >= painted * 8)
+}
+
+fn plate_with_tone(bgra: &[u8], n: u32, dark: bool) -> Vec<u8> {
     if n < 8 || bgra.len() < (n * n * 4) as usize {
         return bgra.to_vec();
     }
@@ -266,7 +284,11 @@ pub fn plate(bgra: &[u8], n: u32) -> Vec<u8> {
         let half = n as f32 * BODY / 2.0;
         for y in 0..n {
             let t = y as f32 / n as f32;
-            let v = (255.0 - 22.0 * t) as u32;
+            let v = if dark {
+                56.0 - 20.0 * t
+            } else {
+                255.0 - 22.0 * t
+            } as u32;
             for x in 0..n {
                 let cov = squircle_cov(n, half, x, y);
                 if cov > 0.0 {
@@ -565,4 +587,22 @@ mod tests {
             assert!(px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn launcher_plate_contrasts_with_white_transparent_glyphs() {
+    let n = 32u32;
+    let mut icon = vec![0; (n * n * 4) as usize];
+    for y in 10..22 {
+        for x in 10..22 {
+            let at = ((y * n + x) * 4) as usize;
+            icon[at..at + 4].fill(255);
+        }
+    }
+    let plate = plate_for_launcher(&icon, n);
+    let background = ((16 * n + 6) * 4) as usize;
+    let center = ((16 * n + 16) * 4) as usize;
+    assert!(plate[background] < 90 && plate[background + 3] > 220);
+    assert!(plate[center] > 240);
 }

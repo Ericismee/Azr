@@ -1,36 +1,41 @@
 pub fn score(query: &str, name: &str) -> Option<u32> {
-    let q: Vec<char> = query.trim().to_lowercase().chars().collect();
-    if q.is_empty() {
+    score_normalized(&query.trim().to_lowercase(), name, true)
+}
+
+fn score_normalized(query: &str, name: &str, allow_subsequence: bool) -> Option<u32> {
+    if query.is_empty() {
         return None;
     }
     let n_low = name.to_lowercase();
-    let n: Vec<char> = n_low.chars().collect();
-    let qs: String = q.iter().collect();
-    if n_low == qs {
+    if n_low == query {
         return Some(1000);
     }
-    if n_low.starts_with(&qs) {
-        return Some(900 - (n.len() as u32).min(100));
+    if n_low.starts_with(query) {
+        return Some(900 - (n_low.chars().count() as u32).min(100));
     }
     let words: Vec<&str> = n_low
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    if let Some(i) = words.iter().position(|w| w.starts_with(&qs)) {
+    if let Some(i) = words.iter().position(|w| w.starts_with(query)) {
         return Some(800 - (i as u32 * 20).min(100));
     }
     let initials: String = words.iter().filter_map(|w| w.chars().next()).collect();
-    if initials.starts_with(&qs) {
+    if initials.starts_with(query) {
         return Some(700);
     }
-    if let Some(pos) = n_low.find(&qs) {
+    if let Some(pos) = n_low.find(query) {
         return Some(600 - (pos as u32).min(100));
     }
+    if !allow_subsequence {
+        return None;
+    }
+    let q: Vec<char> = query.chars().collect();
     let mut qi = 0;
     let mut gaps = 0u32;
     let mut last: Option<usize> = None;
-    for (i, c) in n.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
+    for (i, c) in n_low.chars().enumerate() {
+        if qi < q.len() && c == q[qi] {
             if let Some(l) = last {
                 gaps += (i - l - 1) as u32;
             }
@@ -42,7 +47,7 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
 }
 
 pub fn rank(query: &str, names: &[String], limit: usize) -> Vec<usize> {
-    rank_apps(query, names, limit, |_| 0, |_| 0)
+    rank_matches(query, names, limit, |_| None, |_| 0, |_| false)
 }
 
 pub fn rank_apps(
@@ -52,12 +57,87 @@ pub fn rank_apps(
     priority: impl Fn(usize) -> u8,
     usage: impl Fn(usize) -> u32,
 ) -> Vec<usize> {
+    rank_apps_with_aliases(query, names, limit, priority, usage, |_| false)
+}
+
+pub fn rank_apps_with_aliases(
+    query: &str,
+    names: &[String],
+    limit: usize,
+    priority: impl Fn(usize) -> u8,
+    usage: impl Fn(usize) -> u32,
+    exact_alias: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    rank_matches(
+        query,
+        names,
+        limit,
+        |i| Some(priority(i)),
+        usage,
+        exact_alias,
+    )
+}
+
+pub fn app_alias(query: &str, name: &str, path: &str) -> bool {
+    let name = name.to_lowercase();
+    let path = path.to_ascii_lowercase();
+    let exe = path.rsplit(['\\', '/']).next().unwrap_or("");
+    let aliases: &[&str] = match name.as_str() {
+        "command prompt" => &["cmd", "command", "command line", "dấu nhắc lệnh"],
+        "windows powershell" => &["powershell", "powershell 5.1"],
+        "windows powershell ise" => &["ise", "powershell ise"],
+        "file explorer" => &["explorer", "files", "trình quản lý tệp"],
+        "task manager" => &["taskmgr", "task manager", "trình quản lý tác vụ"],
+        "settings" => &["settings", "cài đặt"],
+        "control panel" => &["control", "control panel", "bảng điều khiển"],
+        "calculator" => &["calc", "máy tính"],
+        "snipping tool" => &["snip", "chụp màn hình"],
+        "visual studio code" => &["vscode", "vs code"],
+        _ if exe == "cmd.exe" => &["cmd", "command", "command prompt", "dấu nhắc lệnh"],
+        _ if exe == "taskmgr.exe" => &["taskmgr", "task manager", "trình quản lý tác vụ"],
+        _ if path.starts_with(r"shell:appsfolder\microsoft.windowscalculator_") => {
+            &["calc", "calculator", "máy tính"]
+        }
+        _ => &[],
+    };
+    aliases.contains(&query)
+}
+
+fn rank_matches(
+    query: &str,
+    names: &[String],
+    limit: usize,
+    priority: impl Fn(usize) -> Option<u8>,
+    usage: impl Fn(usize) -> u32,
+    exact_alias: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let short_query = query.chars().take(3).count() < 3;
+    let minimum = if short_query { 700 } else { 500 };
     let mut v: Vec<(usize, u32, u32, u8)> = names
         .iter()
         .enumerate()
         .filter_map(|(i, name)| {
-            let score = score(query, name)?;
             let source = priority(i);
+            // Scanned executables are searchable by full name without scoring helper binaries.
+            let score = if exact_alias(i) {
+                1000
+            } else if source == Some(0) {
+                if name.to_lowercase() != query || query.is_empty() {
+                    return None;
+                }
+                1000
+            } else {
+                score_normalized(&query, name, source.is_none())?
+            };
+            if score != 1000 {
+                match source {
+                    Some(1) if short_query || score < 700 => return None,
+                    Some(_) if score < minimum => return None,
+                    _ => {}
+                }
+            }
+            let source = source.unwrap_or_default();
             // App titles often start with a vendor, e.g. Google Chrome.
             let relevance = if source > 0 && (701..=800).contains(&score) {
                 870 - (800 - score) / 2
@@ -94,9 +174,9 @@ fn usage_promotes_matches_but_never_hides_an_exact_match() {
 
 #[cfg(test)]
 #[test]
-fn registered_apps_outrank_unregistered_prefix_matches_without_hiding_exact_exes() {
+fn registered_apps_outrank_partial_matches_but_full_executable_names_work() {
     let names = ["chcon", "chmod", "Google Chrome", "ChatGPT"].map(str::to_string);
-    let registered = |i| u8::from(i >= 2);
+    let registered = |i| if i >= 2 { 2 } else { 0 };
     assert_eq!(rank_apps("ch", &names, 4, registered, |_| 0)[..2], [3, 2]);
     assert_eq!(
         rank_apps("ch", &names, 4, registered, |i| if i == 2 { 65 } else { 0 })[0],
@@ -120,6 +200,54 @@ fn regular_apps_take_precedence_over_system_helpers_for_short_queries() {
     let priority = |i| [0, 1, 1, 2, 2][i];
     assert_eq!(rank_apps("ch", &names, 5, priority, |_| 0)[..2], [4, 3]);
     assert_eq!(rank_apps("character map", &names, 5, priority, |_| 0)[0], 1);
+}
+
+#[cfg(test)]
+#[test]
+fn app_queries_hide_helper_executables_and_weak_matches() {
+    let names = [
+        "Zalo",
+        "ZaloExecutable",
+        "Zoom Workplace",
+        "7za",
+        "Character Map",
+        "Google Chrome",
+        "7-Zip File Manager",
+    ]
+    .map(str::to_string);
+    let priority = |i| [2, 0, 2, 0, 1, 2, 2][i];
+    let find = |q| rank_apps(q, &names, 10, priority, |_| 0);
+    assert_eq!(find("za"), [0]);
+    assert_eq!(find("ch"), [5]);
+    assert_eq!(find("7"), [6]);
+    assert_eq!(find("7za"), [3]);
+    assert_eq!(find("character map"), [4]);
+}
+#[cfg(test)]
+#[test]
+fn windows_app_aliases_promote_the_app_over_helpers() {
+    let names = [
+        "Command Prompt for vctl",
+        "Command Prompt",
+        "Calculator",
+        "cmd",
+    ]
+    .map(str::to_string);
+    let rank = |query: &str| {
+        rank_apps_with_aliases(
+            query,
+            &names,
+            8,
+            |i| [2, 1, 2, 0][i],
+            |_| 0,
+            |i| i < 3 && app_alias(query, &names[i], ""),
+        )
+    };
+    assert_eq!(rank("cmd").first(), Some(&1));
+    assert_eq!(rank("command").first(), Some(&1));
+    assert_eq!(rank("calc").first(), Some(&2));
+    assert_eq!(rank("máy tính").first(), Some(&2));
+    assert!(!app_alias("cmd", "Command Prompt for vctl", ""));
 }
 
 pub fn eval(expr: &str) -> Option<f64> {

@@ -41,7 +41,7 @@ unsafe fn item_text(m: HMENU, pos: u32) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-unsafe fn collect(m: HMENU, depth: u8, out: &mut Vec<Entry>) {
+pub(crate) unsafe fn collect(m: HMENU, depth: u8, out: &mut Vec<Entry>) {
     let n = GetMenuItemCount(Some(m));
     if n <= 0 || depth > 2 {
         return;
