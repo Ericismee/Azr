@@ -89,27 +89,37 @@ pub fn cloaked(hwnd: isize) -> bool {
 }
 
 fn is_cloaked(hwnd: HWND) -> bool {
+    cloak_flags(hwnd) != 0
+}
+
+fn cloak_flags(hwnd: HWND) -> u32 {
     let mut cloaked = 0u32;
     unsafe {
-        DwmGetWindowAttribute(
+        if DwmGetWindowAttribute(
             hwnd,
             DWMWA_CLOAKED,
             &mut cloaked as *mut u32 as *mut c_void,
             4,
         )
-        .is_ok()
-            && cloaked != 0
+        .is_err()
+        {
+            return 0;
+        }
+        cloaked
     }
 }
 
 struct Ctx {
     own_pid: u32,
+    include_shell_cloaked: bool,
     out: Vec<Win>,
 }
 
 unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let ctx = &mut *(lparam.0 as *mut Ctx);
-    if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
+    let cloak = cloak_flags(hwnd);
+    let hidden = cloak != 0 && !(ctx.include_shell_cloaked && cloak == 2);
+    if !IsWindowVisible(hwnd).as_bool() || hidden {
         return BOOL(1);
     }
     let title = text_of(hwnd);
@@ -166,7 +176,16 @@ unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> BOOL {
 }
 
 pub fn list(own_pid: u32) -> Vec<Win> {
+    list_with_cloak(own_pid, false)
+}
+
+pub fn for_desktop_previews(own_pid: u32) -> Vec<Win> {
+    list_with_cloak(own_pid, true)
+}
+
+fn list_with_cloak(own_pid: u32, include_shell_cloaked: bool) -> Vec<Win> {
     let mut ctx = Ctx {
+        include_shell_cloaked,
         own_pid,
         out: Vec::new(),
     };

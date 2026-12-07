@@ -441,6 +441,7 @@ pub fn toggle_mode(mode: Mode) {
 }
 
 pub fn toggle_launchpad_from_windows_key() {
+    crate::mission::close();
     toggle_mode_with_fullscreen(Mode::Apps, true);
 }
 
@@ -1259,16 +1260,6 @@ impl Spot {
                 *i,
             )
         });
-        let frequent: Vec<_> = ranked
-            .iter()
-            .copied()
-            .filter(|i| {
-                usage_by_index
-                    .get(i)
-                    .is_some_and(|(count, _, _)| *count > 1)
-            })
-            .take(COLS)
-            .collect();
         self.app_groups.clear();
         for i in ranked {
             let app = &self.apps[i];
@@ -1292,7 +1283,6 @@ impl Spot {
             Some(AppGrid::Recent),
             recent.into_iter().take(COLS),
         );
-        self.push_app_section("Most used", None, frequent.into_iter());
         for cat in appcat::ALL {
             if let Some(indices) = self.app_groups.get(&cat) {
                 let mut preview = [0; COLS];

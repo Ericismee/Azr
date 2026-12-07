@@ -203,6 +203,13 @@ fn main() {
         mainwin::set_exit_timer(main_hwnd, s);
     }
 
+    if let Err(e) = mission::init(&host.compositor) {
+        log::line("mission", &format!("gagal: {e}"));
+    }
+    if let Err(e) = switcher::init() {
+        log::line("switcher", &format!("gagal: {e}"));
+    }
+
     if !args.no_dock {
         let created = dock::Dock::create(
             &host,
@@ -239,9 +246,6 @@ fn main() {
             args.settings_scroll as f32,
         );
     }
-    if let Err(e) = mission::init(&host.compositor) {
-        log::line("mission", &format!("gagal: {e}"));
-    }
     if let Err(e) = launchpad::init(&host.compositor) {
         log::line("launchpad", &format!("gagal: {e}"));
     }
@@ -262,9 +266,6 @@ fn main() {
     }
     if let Err(e) = controlcenter::init(&host.compositor) {
         log::line("controlcenter", &format!("gagal: {e}"));
-    }
-    if let Err(e) = switcher::init() {
-        log::line("switcher", &format!("gagal: {e}"));
     }
     if let Err(e) = menubar::init(&host.compositor) {
         log::line("menubar", &format!("gagal: {e}"));

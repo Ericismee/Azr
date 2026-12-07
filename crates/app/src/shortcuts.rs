@@ -147,6 +147,14 @@ pub fn set_launchpad_preset(key: u8) -> bool {
     let mut next = prefs::get();
     next.launchpad_key = key;
     next.shortcuts[Command::Launchpad.index()] = None;
+    if key == 1 {
+        prefs::update(|settings| {
+            settings.launchpad_key = key;
+            settings.shortcuts[Command::Launchpad.index()] = None;
+        });
+        sync();
+        return true;
+    }
     apply(next, Command::Launchpad)
 }
 

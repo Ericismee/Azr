@@ -135,14 +135,7 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             None
         };
         if let Some((enabled, held, msg)) = binding {
-            if down
-                && alt
-                && !ctrl
-                && enabled.load(Ordering::Relaxed)
-                && (msg != WM_OVERVIEW
-                    || ALT_SWITCHING.load(Ordering::Relaxed)
-                    || !crate::fullscreen::on_pointer())
-            {
+            if down && alt && !ctrl && enabled.load(Ordering::Relaxed) {
                 if !held.swap(true, Ordering::Relaxed) {
                     if msg == WM_OVERVIEW {
                         ALT_SWITCHING.store(true, Ordering::Relaxed);

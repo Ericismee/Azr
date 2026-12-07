@@ -441,7 +441,7 @@ impl Default for Settings {
             battery_pct: 2,
             menu_logo: 1,
             main_display: 0,
-            overview_alt_tab: false,
+            overview_alt_tab: true,
             launchpad_key: 0,
             shortcuts: [None; 3],
             launchpad_icon: 0,
@@ -1487,8 +1487,9 @@ mod launchpad_pref_tests {
     }
 
     #[test]
-    fn overview_alt_tab_requires_explicit_opt_in() {
-        assert!(!Settings::parse("switcher=true\n").overview_alt_tab);
+    fn overview_alt_tab_defaults_to_azr_and_honors_explicit_opt_out() {
+        assert!(Settings::parse("switcher=true\n").overview_alt_tab);
+        assert!(!Settings::parse("overview_alt_tab=false\n").overview_alt_tab);
         let selected = Settings::parse("overview_alt_tab=true\n");
         assert!(Settings::parse(&selected.serialize()).overview_alt_tab);
     }
