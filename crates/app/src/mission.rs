@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
@@ -57,10 +56,10 @@ impl FramePump {
                     if worker_state.load(Ordering::Acquire) == STOPPED {
                         break;
                     }
-                    if worker_state
+                    let enqueue = worker_state
                         .compare_exchange(READY, POSTED, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_ok()
-                    {
+                        .is_ok();
+                    if enqueue {
                         let sent = unsafe {
                             PostMessageW(
                                 Some(HWND(target as *mut _)),
@@ -75,7 +74,13 @@ impl FramePump {
                     }
                     let now = Instant::now();
                     if now >= end {
-                        break;
+                        if enqueue {
+                            break;
+                        }
+                        // The queued frame may have run just before the deadline.
+                        // Retry at the next refresh so the last frame is always sent.
+                        next = now + period;
+                        continue;
                     }
                     // Advance the deadline without replaying frames missed by a busy UI thread.
                     while next <= now {
@@ -219,7 +224,7 @@ pub fn show() {
 }
 
 fn show_mode(switch_only: bool) {
-    if crate::fullscreen::on_selected() {
+    if !switch_only && crate::fullscreen::on_selected() {
         return;
     }
     if MC.with(|c| c.borrow().is_some()) {
@@ -234,7 +239,7 @@ fn show_mode(switch_only: bool) {
                 m.t0 = Instant::now();
                 if m.switch_only {
                     m.done = true;
-                    m.place_switch_thumbnails();
+                    m.place_switch_thumbnails(0);
                     m.draw_window_labels();
                     m.queue_switch_icons();
                     unsafe {
@@ -244,6 +249,10 @@ fn show_mode(switch_only: bool) {
                     let root = m.popup.root();
                     let _ = crate::motion::scalar(&m.comp, root, "Opacity", 0.0, 1.0, 75);
                     crate::topmost::request_raise();
+                    match FramePump::start(m.popup.hwnd, m.t0, m.refresh_hz) {
+                        Ok(frames) => m.frames = Some(frames),
+                        Err(_) => m.place_switch_thumbnails(255),
+                    }
                     return;
                 }
                 m.step();
@@ -289,6 +298,12 @@ pub fn step_switch(reverse: bool) {
 pub fn accept_alt_tab() {
     if with_mc(|m| m.switch_only).unwrap_or(false) {
         commit_switch();
+    }
+}
+
+pub fn cancel_alt_tab() {
+    if with_mc(|m| m.switch_only).unwrap_or(false) {
+        close();
     }
 }
 
@@ -367,37 +382,86 @@ pub fn close() {
     let m = MC.with(|c| c.borrow_mut().take());
     if let Some(m) = m {
         let h = m.popup.hwnd;
+        let was_switcher = m.switch_only;
         drop(m);
         unsafe {
             let _ = DestroyWindow(h);
         }
-        azr_platform::sys::trim_later(5000);
+        if !was_switcher {
+            azr_platform::sys::trim_later(5000);
+        }
     }
+}
+
+fn switch_panel(count: usize, screen: (i32, i32), dpi: f32) -> (i32, i32, i32, i32) {
+    let (width, height) = screen;
+    let rows = if count <= 3 {
+        1.0
+    } else if count <= 8 {
+        2.0
+    } else {
+        3.0
+    };
+    let w = ((count.clamp(2, 4) as f32 * 232.0 + 42.0) * dpi)
+        .min(width as f32 * 0.90)
+        .round() as i32;
+    let h = ((rows * 204.0 + 48.0) * dpi)
+        .min(height as f32 * 0.80)
+        .round() as i32;
+    ((width - w) / 2, (height - h) / 2, w, h)
 }
 
 fn switch_grid(sizes: &[(f32, f32)], (width, height): (i32, i32), dpi: f32) -> Vec<Rect> {
     let (width, height) = (width as f32, height as f32);
+    let margin = (22.0 * dpi).min(width * 0.08);
+    let top = (18.0 * dpi).min(height * 0.08);
     grid(
         sizes,
         Rect {
-            x: width * 0.065,
-            y: height * 0.10,
-            w: width * 0.87,
-            h: height * 0.80,
+            x: margin,
+            y: top,
+            w: width - 2.0 * margin,
+            h: height - 2.0 * top,
         },
-        22.0 * dpi,
-        35.0 * dpi,
+        16.0 * dpi,
+        30.0 * dpi,
     )
 }
 
 fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<Box<Mc>>> {
-    let display = crate::display::selected();
+    let display = if switch_only {
+        crate::display::for_pointer(focus::foreground())
+    } else {
+        crate::display::selected()
+    };
     let screen = display.size();
     let (ox, oy) = display.origin();
+    let mut wins = enumerate::list(std::process::id());
+    if switch_only && wins.is_empty() {
+        return Ok(None);
+    }
+    wins.sort_by_key(|w| std::cmp::Reverse(tracker::recent(w.hwnd)));
+    let dpi = display.dpi();
+    let (x, y, panel_w, panel_h) = if switch_only {
+        switch_panel(wins.len(), screen, dpi)
+    } else {
+        (0, 0, screen.0, screen.1)
+    };
     let mut look = prefs::look(prefs::Role::Dark);
-    look.blur_sigma = look.blur_sigma.clamp(12.0, 20.0);
-    look.tint = [if switch_only { 48 } else { 72 }, 16, 20, 30];
-    let base = azr_ui::glass::GlassParams::dark((10.0, 10.0), 0.0);
+    let radius = if switch_only { 25.0 * dpi } else { 0.0 };
+    if switch_only {
+        let glass = prefs::look(prefs::Role::Dock);
+        look.blur_sigma = glass.blur_sigma.clamp(9.0, 23.0);
+        look.tint = [glass.tint[0].clamp(88, 144), 22, 26, 35];
+        look.rim = [126, 255, 255, 255];
+        look.solid = [244, 23, 27, 36];
+        look.liquify = glass.liquify;
+        look.highlight = if glass.liquify { 0.58 } else { 0.28 };
+    } else {
+        look.blur_sigma = look.blur_sigma.clamp(12.0, 20.0);
+        look.tint = [72, 16, 20, 30];
+    }
+    let base = azr_ui::glass::GlassParams::dark((10.0, 10.0), radius);
     let mut popup = Popup::new_with(
         comp,
         w!("AzrMission"),
@@ -406,22 +470,23 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
         prefs::apply(base, &look),
         true,
     )?;
-    popup.set_rect(ox, oy, screen.0, screen.1)?;
-    let dpi = unsafe { GetDpiForWindow(popup.hwnd) }.max(96) as f32 / 96.0;
-    popup.panel.set_radius(0.0)?;
+    popup.set_rect(ox + x, oy + y, panel_w, panel_h)?;
+    if !azr_platform::sys::conditions().transparency {
+        popup.panel.set_tier(azr_ui::glass::Tier::Solid)?;
+    }
     let dst = popup.hwnd.0 as isize;
 
-    let mut wins: Vec<_> = enumerate::list(std::process::id()).into_iter().collect();
-    wins.sort_by_key(|w| std::cmp::Reverse(tracker::recent(w.hwnd)));
     let mut tiles = Vec::new();
     let mut sizes = Vec::new();
     for w in &wins {
-        let handle = if focus::is_minimized(w.hwnd) {
+        let handle = if !switch_only && focus::is_minimized(w.hwnd) {
             None
         } else {
             thumbnail::register(dst, w.hwnd)
         };
-        let size = handle.and_then(thumbnail::source_size);
+        let size = handle
+            .and_then(thumbnail::source_size)
+            .filter(|&(w, h)| w > 0 && h > 0);
         let (sw, sh) = size.unwrap_or((480, 300));
         let (fx, fy, fw, fh) = if size.is_some() {
             snapshot::frame_rect(w.hwnd).unwrap_or((ox, oy, sw, sh))
@@ -472,14 +537,8 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
             last_rect: None,
         });
     }
-    if tiles.is_empty() {
-        unsafe {
-            let _ = DestroyWindow(popup.hwnd);
-        }
-        return Ok(None);
-    }
     let g = if switch_only {
-        switch_grid(&sizes, screen, dpi)
+        switch_grid(&sizes, (panel_w, panel_h), dpi)
     } else {
         let margin = (60.0 * dpi).min(screen.0 as f32 / 8.0);
         let top = 124.0 * dpi;
@@ -530,6 +589,13 @@ impl Mc {
     fn step(&mut self) {
         let t = (self.t0.elapsed().as_secs_f32() / ANIMATION_TIME.as_secs_f32()).clamp(0.0, 1.0);
         let e = 1.0 - (1.0 - t).powi(3);
+        if self.switch_only {
+            self.place_switch_thumbnails((255.0 * e).round() as u8);
+            if t >= 1.0 {
+                self.frames = None;
+            }
+            return;
+        }
         if let Some(intervals) = self.intervals.as_mut() {
             let now = Instant::now();
             if let Some(last) = self.last_tick.replace(now) {
@@ -639,7 +705,7 @@ impl Mc {
         }
     }
 
-    fn place_switch_thumbnails(&mut self) {
+    fn place_switch_thumbnails(&self, opacity: u8) {
         for tile in &self.tiles {
             if let Some(handle) = tile.handle {
                 let r = tile.to;
@@ -651,7 +717,7 @@ impl Mc {
                         (r.x + r.w).round() as i32,
                         (r.y + r.h).round() as i32,
                     ),
-                    255,
+                    opacity,
                 );
             }
         }
@@ -683,7 +749,7 @@ impl Mc {
             let _ = children.RemoveAll();
             let _ = children.InsertAtTop(&self.highlight);
         }
-        self.place_switch_thumbnails();
+        self.place_switch_thumbnails(255);
         self.draw_window_labels();
         self.queue_switch_icons();
         self.set_hover(next);
@@ -823,11 +889,12 @@ impl Mc {
         let d = self.dpi;
         let (names, cur) = azr_platform::vdesk::list();
         self.cur_desk = cur;
-        let (cw, ch, gap) = (144.0 * d, 64.0 * d, 12.0 * d);
         let n = names.len() as f32;
+        let sw = self.popup.rect.2 as f32;
+        let d = d.min((sw * 0.92) / (n * 156.0 + 48.0));
+        let (cw, ch, gap) = (144.0 * d, 64.0 * d, 12.0 * d);
         let plus_w = 48.0 * d;
         let total = n * cw + (n - 1.0) * gap + gap + plus_w;
-        let sw = self.popup.rect.2 as f32;
         let x0 = (sw - total) / 2.0;
         let y = 37.0 * d;
         self.desks.clear();
@@ -1008,6 +1075,11 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            // Initial placement on a monitor at another DPI can send this
+            // synchronously, before there is an active switcher to close.
+            if !with_mc(|m| m.popup.hwnd == hwnd).unwrap_or(false) {
+                return LRESULT(0);
+            }
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             LRESULT(0)
         }
@@ -1019,6 +1091,9 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 commit_switch();
             } else if [VK_LEFT.0, VK_RIGHT.0, VK_UP.0, VK_DOWN.0].contains(&key) {
                 with_mc(|m| {
+                    if m.tiles.is_empty() {
+                        return;
+                    }
                     let Some(index) = m.hover else {
                         m.set_hover(Some(0));
                         return;
@@ -1098,7 +1173,7 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            if (wp.0 & 0xFFFF) == 0 {
+            if (wp.0 & 0xFFFF) == 0 && with_mc(|m| !m.switch_only).unwrap_or(false) {
                 let _ = PostMessageW(Some(hwnd), WM_APP + 90, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
@@ -1113,7 +1188,26 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 #[cfg(test)]
 mod tests {
-    use super::{next_live_selection, switch_grid};
+    use super::{next_live_selection, switch_grid, switch_panel};
+
+    #[test]
+    fn switch_panel_is_centered_and_bounded_on_small_and_large_displays() {
+        for (width, height, dpi) in [(600, 480, 2.0), (1920, 1080, 1.0), (2560, 1440, 1.5)] {
+            for count in [1, 3, 8, 40] {
+                let (x, y, w, h) = switch_panel(count, (width, height), dpi);
+                assert!(x > 0 && y > 0);
+                assert!(x + w < width && y + h < height);
+                assert!((width - (2 * x + w)).abs() <= 1);
+                assert!((height - (2 * y + h)).abs() <= 1);
+                let sizes = vec![(480.0, 300.0); count];
+                for tile in switch_grid(&sizes, (w, h), dpi) {
+                    assert!(tile.w > 0.0 && tile.h > 0.0);
+                    assert!(tile.x >= 0.0 && tile.y >= 0.0);
+                    assert!(tile.x + tile.w <= w as f32 && tile.y + tile.h <= h as f32);
+                }
+            }
+        }
+    }
 
     #[test]
     fn switch_grid_preserves_window_preview_aspects() {

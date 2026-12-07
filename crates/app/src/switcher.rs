@@ -4,7 +4,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_MENU, VK_RMENU, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LMENU, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN,
+    VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -12,6 +13,7 @@ const WM_CYCLE: u32 = WM_APP + 125;
 const WM_OVERVIEW: u32 = WM_APP + 126;
 const WM_TASK_MANAGER: u32 = WM_APP + 127;
 const WM_OVERVIEW_ACCEPT: u32 = WM_APP + 128;
+const WM_OVERVIEW_CANCEL: u32 = WM_APP + 129;
 const T_TASK_MANAGER: usize = 1;
 
 static TARGET: AtomicIsize = AtomicIsize::new(0);
@@ -81,6 +83,17 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
         let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
         let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+        // Match the release to its captured press even if the modifiers changed.
+        if !down && vk == VK_TAB.0 && TAB_HELD.swap(false, Ordering::Relaxed) {
+            return LRESULT(1);
+        }
+
+        // Keep the Windows Task View chord in Explorer, including during key capture.
+        if vk == VK_TAB.0
+            && (GetAsyncKeyState(VK_LWIN.0 as i32) < 0 || GetAsyncKeyState(VK_RWIN.0 as i32) < 0)
+        {
+            return CallNextHookEx(None, code, wp, lp);
+        }
         if crate::shortcuts::capture_key(vk, down, alt, ctrl, shift) {
             return LRESULT(1);
         }
@@ -88,6 +101,12 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         if vk == VK_ESCAPE.0 && ctrl && shift && down {
             // Windows handles the original shortcut. Recover an existing hidden window afterwards.
             let _ = PostMessageW(Some(target), WM_TASK_MANAGER, WPARAM(0), LPARAM(0));
+        }
+
+        // Alt+Esc belongs to Windows except while Azr owns a window switch.
+        if down && vk == VK_ESCAPE.0 && ALT_SWITCHING.swap(false, Ordering::Relaxed) {
+            let _ = PostMessageW(Some(target), WM_OVERVIEW_CANCEL, WPARAM(0), LPARAM(0));
+            return LRESULT(1);
         }
 
         if !down && [VK_MENU.0, VK_LMENU.0, VK_RMENU.0].contains(&vk) {
@@ -120,7 +139,9 @@ unsafe extern "system" fn key_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 && alt
                 && !ctrl
                 && enabled.load(Ordering::Relaxed)
-                && (msg != WM_OVERVIEW || !crate::fullscreen::active())
+                && (msg != WM_OVERVIEW
+                    || ALT_SWITCHING.load(Ordering::Relaxed)
+                    || !crate::fullscreen::on_pointer())
             {
                 if !held.swap(true, Ordering::Relaxed) {
                     if msg == WM_OVERVIEW {
@@ -144,6 +165,7 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_CYCLE => crate::macshortcuts::cycle(wp.0 != 0),
         WM_OVERVIEW => crate::mission::step_switch(wp.0 != 0),
         WM_OVERVIEW_ACCEPT => crate::mission::accept_alt_tab(),
+        WM_OVERVIEW_CANCEL => crate::mission::cancel_alt_tab(),
         WM_TASK_MANAGER => {
             SetTimer(Some(hwnd), T_TASK_MANAGER, 350, None);
         }

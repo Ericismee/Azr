@@ -57,7 +57,7 @@ const VI: &[(&str, &str)] = &[
     ("Windows main display", "Theo màn hình chính của Windows"),
     ("Move Azr to this display", "Chuyển Azr sang màn hình này"),
     ("New window", "Cửa sổ mới"),
-    ("Open Overview with Alt+Tab", "Mở Tổng quan bằng Alt+Tab"),
+    ("Use Azr window switcher for Alt+Tab", "Dùng trình chuyển cửa sổ Azr với Alt+Tab"),
     ("Move the pointer into a screen corner to run its assigned action.", "Rê chuột vào một góc màn hình để thực hiện tác vụ đã gán. Bấm một góc trong hình để đổi tác vụ."),
     ("Preview", "Xem trước"),
     (

@@ -1,10 +1,12 @@
 use windows::core::BOOL;
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, DEVMODEW, ENUM_CURRENT_SETTINGS,
-    HDC, HMONITOR, MONITORINFOEXW,
+    EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint,
+    MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, HDC, HMONITOR, MONITORINFOEXW,
+    MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 #[derive(Clone, Copy)]
 pub struct Display {
@@ -104,6 +106,30 @@ pub fn list() -> Vec<Display> {
     }
     monitors.sort_unstable_by_key(|m: &Display| m.id);
     monitors
+}
+
+pub fn for_pointer(foreground: isize) -> Display {
+    let mut point = POINT::default();
+    let monitor = unsafe {
+        if GetCursorPos(&mut point).is_ok() {
+            MonitorFromPoint(point, MONITOR_DEFAULTTONULL)
+        } else {
+            HMONITOR::default()
+        }
+    };
+    let monitors = list();
+    monitors
+        .iter()
+        .copied()
+        .find(|display| display.monitor == monitor)
+        .or_else(|| {
+            let monitor =
+                unsafe { MonitorFromWindow(HWND(foreground as *mut _), MONITOR_DEFAULTTONULL) };
+            monitors
+                .into_iter()
+                .find(|display| display.monitor == monitor)
+        })
+        .unwrap_or_else(selected)
 }
 
 pub fn selected() -> Display {

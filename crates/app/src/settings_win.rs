@@ -2375,7 +2375,7 @@ impl Win {
                             Action::StageOn,
                         ),
                         RowDef::Toggle(
-                            prefs::tr("Open Overview with Alt+Tab"),
+                            prefs::tr("Use Azr window switcher for Alt+Tab"),
                             s.overview_alt_tab,
                             Action::SwitcherOn,
                         ),
