@@ -173,6 +173,7 @@ struct Spot {
     comp: Compositor,
     dpi: f32,
     appearance: (azr_core::settings::Look, azr_ui::glass::Tier),
+    backdrop_luma: Option<f32>,
     screen: (i32, i32),
     mode: Mode,
     query: String,
@@ -347,6 +348,13 @@ fn url_encode(s: &str) -> String {
 
 fn hit(r: Rect, x: f32, y: f32) -> bool {
     x >= r.0 && x < r.0 + r.2 && y >= r.1 && y < r.1 + r.3
+}
+
+fn visible_cell(rect: Rect, viewport: (f32, f32)) -> Rect {
+    let (x, y, width, height) = rect;
+    let top = y.max(viewport.0);
+    let bottom = (y + height).min(viewport.1);
+    (x, top, width, (bottom - top).max(0.0))
 }
 
 fn quick_file() -> std::path::PathBuf {
@@ -546,10 +554,36 @@ fn appearance() -> (azr_core::settings::Look, azr_ui::glass::Tier) {
     (look, tier)
 }
 
+fn contrast_look(
+    mut look: azr_core::settings::Look,
+    backdrop_luma: Option<f32>,
+) -> azr_core::settings::Look {
+    if backdrop_luma.is_some_and(|luma| luma >= 0.64) && look.tint[0] < 255 {
+        if look.tint[0] > 0 {
+            let tint = look.tint[0].min(72).saturating_sub(4).max(1);
+            look.tint = [tint, 26, 29, 35];
+        }
+        look.fg = [20, 23, 30];
+    }
+    look
+}
+
+fn sample_backdrop(g: Geo) -> Option<f32> {
+    let (x, y, w, h) = g.win;
+    let points = [
+        (x + w / 4, y + h / 6),
+        (x + 3 * w / 4, y + h / 6),
+        (x + w / 2, y + h / 3),
+        (x + w / 4, y + h / 2),
+        (x + 3 * w / 4, y + h / 2),
+    ];
+    sys::screen_luma(&points)
+}
+
 fn create(comp: &Compositor) -> windows_core::Result<Box<Spot>> {
     let work = crate::popup::pointer_work_area();
     let screen = (work.right - work.left, work.bottom - work.top);
-    let (look, tier) = appearance();
+    let (mut look, tier) = appearance();
     let glass = prefs::apply(GlassParams::dark((10.0, 10.0), 27.0), &look);
     let mut popup = Popup::new_with(
         comp,
@@ -568,6 +602,20 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Spot>> {
     let mut g = geo(dpi, screen);
     g.win.0 += work.left;
     g.win.1 += work.top;
+    // Sample behind the hidden popup so the palette remains stable while typing or scrolling.
+    let backdrop_luma = if tier == azr_ui::glass::Tier::Full {
+        let luma = sample_backdrop(g);
+        let adjusted = contrast_look(look, luma);
+        if adjusted != look {
+            look = adjusted;
+            popup
+                .panel
+                .set_params(prefs::apply(GlassParams::dark((10.0, 10.0), 27.0), &look))?;
+        }
+        luma
+    } else {
+        None
+    };
     popup.set_rect(g.win.0, g.win.1, g.win.2, g.win.3)?;
     let idle: Rect = ((g.gw - g.ws) / 2.0, 0.0, g.ws, g.h);
     popup.panel.set_rect(idle.0, idle.1, idle.2, idle.3)?;
@@ -590,6 +638,7 @@ fn create(comp: &Compositor) -> windows_core::Result<Box<Spot>> {
         comp: comp.clone(),
         dpi,
         appearance: (look, tier),
+        backdrop_luma,
         screen,
         mode: Mode::Search,
         query: String::new(),
@@ -654,6 +703,11 @@ impl Spot {
 
     fn refresh_appearance(&mut self) {
         let (look, tier) = appearance();
+        let look = if tier == azr_ui::glass::Tier::Full {
+            contrast_look(look, self.backdrop_luma)
+        } else {
+            look
+        };
         let (old_look, old_tier) = self.appearance;
         if (look, tier) == self.appearance {
             return;
@@ -1212,7 +1266,6 @@ impl Spot {
                 usage_by_index
                     .get(i)
                     .is_some_and(|(count, _, _)| *count > 1)
-                    && !recent.iter().take(COLS).any(|recent| recent == i)
             })
             .take(COLS)
             .collect();
@@ -2246,8 +2299,10 @@ impl Spot {
                     let y = iy + icon + 13.0 * d - height as f32 / 2.0;
                     self.sprite(area, &label, x, y, width as f32, height as f32, 0.92);
                 }
-                self.hits
-                    .push(((cx - cw / 2.0, y0, cw, ch), HitKind::Cell(idx)));
+                self.hits.push((
+                    visible_cell((cx - cw / 2.0, y0, cw, ch), (top, ph)),
+                    HitKind::Cell(idx),
+                ));
             }
             y += shown.div_ceil(COLS) as f32 * ch + 6.0 * d;
             if si + 1 < secs.len() && vis(y, 1.0) {
@@ -2362,8 +2417,10 @@ impl Spot {
                     let y = cy0 + 8.0 * d + icon + 14.0 * d - height as f32 / 2.0;
                     self.sprite(content, &label, x, y, width as f32, height as f32, 1.0);
                 }
-                self.hits
-                    .push(((cx - cw / 2.0, cy0, cw, ch), HitKind::Cell(idx)));
+                self.hits.push((
+                    visible_cell((cx - cw / 2.0, cy0, cw, ch), (top, ph)),
+                    HitKind::Cell(idx),
+                ));
             }
         }
         self.content_h = 6.0 * d + rows_n as f32 * ch + 12.0 * d;
@@ -3468,6 +3525,39 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 #[cfg(test)]
 mod geometry_tests {
     use super::geo;
+
+    #[test]
+    fn bright_backdrop_gets_a_translucent_charcoal_tint_with_dark_text() {
+        use azr_core::settings::{dock_look, Settings};
+        let settings = Settings {
+            dock_opacity: 55,
+            dock_surface: 0,
+            ..Settings::default()
+        };
+        let original = dock_look(&settings, true);
+        let bright = super::contrast_look(original, Some(0.95));
+        assert!(bright.tint[0] < original.tint[0]);
+        assert_eq!(&bright.tint[1..], &[26, 29, 35]);
+        assert_eq!(bright.fg, [20, 23, 30]);
+        assert_eq!(super::contrast_look(original, Some(0.67)).fg, bright.fg);
+        assert_eq!(bright.blur_sigma, original.blur_sigma);
+        assert_eq!(bright.liquify, original.liquify);
+        assert_eq!(super::contrast_look(original, Some(0.12)), original);
+        let clear = azr_core::settings::Look {
+            tint: [0; 4],
+            ..original
+        };
+        let clear_over_white = super::contrast_look(clear, Some(1.0));
+        assert_eq!(clear_over_white.tint, clear.tint);
+        assert_eq!(clear_over_white.fg, bright.fg);
+    }
+
+    #[test]
+    fn clipped_grid_cells_only_respond_inside_the_viewport() {
+        let visible = super::visible_cell((10.0, 80.0, 70.0, 40.0), (20.0, 100.0));
+        assert!(super::hit(visible, 12.0, 90.0));
+        assert!(!super::hit(visible, 12.0, 104.0));
+    }
 
     #[test]
     fn high_dpi_popup_fits_small_portrait_work_area() {

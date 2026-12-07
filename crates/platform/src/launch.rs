@@ -192,20 +192,29 @@ pub fn app_menu(path: String, owner: isize, notify: impl FnOnce(AppMenu) + Send 
             CoTaskMemFree(Some(ptr.0.cast()));
             value
         };
+        let valid_executable = |name: String| {
+            let path = Path::new(&name);
+            (crate::apps::executable(path) && path.is_file()).then_some(name)
+        };
         let executable = target
             .as_ref()
             .and_then(resolve)
-            .or_else(|| item.as_ref().and_then(resolve))
+            .and_then(valid_executable)
+            .or_else(|| item.as_ref().and_then(resolve).and_then(valid_executable))
             .or_else(|| {
                 let item = item.as_ref()?.cast::<IShellItem2>().ok()?;
                 let ptr = unsafe { item.GetString(&PKEY_Link_TargetParsingPath).ok()? };
                 let text = unsafe { ptr.to_string().ok() };
                 unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(ptr.0.cast())) };
-                text
+                text.and_then(valid_executable)
             })
-            .or_else(|| registered_executable(&path))
-            .or_else(|| Path::new(&path).is_absolute().then(|| path.clone()))
-            .filter(|name| crate::apps::executable(Path::new(name)) && Path::new(name).is_file());
+            .or_else(|| registered_executable(&path).and_then(valid_executable))
+            .or_else(|| {
+                Path::new(&path)
+                    .is_absolute()
+                    .then(|| path.clone())
+                    .and_then(valid_executable)
+            });
         let binding = |item: &IShellItem| unsafe {
             item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject)
                 .ok()
