@@ -11,11 +11,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::core::w;
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Color;
@@ -26,6 +27,8 @@ use windows_numerics::{Vector2, Vector3};
 
 const T_ANIM: usize = 1;
 const T_SWITCH_WINDOWS: usize = 2;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const SWITCH_HEADER: f32 = 29.0;
 const WM_SWITCH_ICONS: u32 = WM_APP + 2;
 const WM_ANIMATION_FRAME: u32 = WM_APP + 1;
 const ANIMATION_TIME: Duration = Duration::from_millis(190);
@@ -144,6 +147,11 @@ struct Mc {
     frames: Option<FramePump>,
     done: bool,
     hover: Option<usize>,
+    pointer_tile: Option<usize>,
+    tracking_pointer: bool,
+    close_button: Option<(SpriteVisual, SpriteVisual)>,
+    close_hot: bool,
+    close_pressed: Option<isize>,
     switch_selection: Option<usize>,
     switch_only: bool,
     icon_worker: Option<icons::Worker>,
@@ -411,11 +419,31 @@ fn switch_panel(count: usize, screen: (i32, i32), dpi: f32) -> (i32, i32, i32, i
     ((width - w) / 2, (height - h) / 2, w, h)
 }
 
+fn switch_close_rect(preview: Rect, dpi: f32) -> Rect {
+    let size = (25.0 * dpi).min(preview.w);
+    Rect {
+        x: preview.x + preview.w - size,
+        y: preview.y - size - 2.0 * dpi,
+        w: size,
+        h: size,
+    }
+}
+
+fn contains(rect: Rect, x: f32, y: f32) -> bool {
+    x >= rect.x && x < rect.x + rect.w && y >= rect.y && y < rect.y + rect.h
+}
+
+fn switch_controls_scale(count: usize, height: i32, dpi: f32) -> f32 {
+    // Leave room for actual previews when a small display has many windows.
+    dpi.min(height as f32 / (72.0 * (count.max(1) as f32).sqrt()))
+}
+
 fn switch_grid(sizes: &[(f32, f32)], (width, height): (i32, i32), dpi: f32) -> Vec<Rect> {
+    let dpi = switch_controls_scale(sizes.len(), height, dpi);
     let (width, height) = (width as f32, height as f32);
     let margin = (22.0 * dpi).min(width * 0.08);
     let top = (18.0 * dpi).min(height * 0.08);
-    grid(
+    let mut previews = grid(
         sizes,
         Rect {
             x: margin,
@@ -424,8 +452,12 @@ fn switch_grid(sizes: &[(f32, f32)], (width, height): (i32, i32), dpi: f32) -> V
             h: height - 2.0 * top,
         },
         16.0 * dpi,
-        30.0 * dpi,
-    )
+        (30.0 + SWITCH_HEADER) * dpi,
+    );
+    for preview in &mut previews {
+        preview.y += SWITCH_HEADER * dpi;
+    }
+    previews
 }
 
 fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<Box<Mc>>> {
@@ -570,6 +602,11 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
         frames: None,
         done: false,
         hover: None,
+        pointer_tile: None,
+        tracking_pointer: false,
+        close_button: None,
+        close_hot: false,
+        close_pressed: None,
         switch_selection: None,
         switch_only,
         icon_worker: None,
@@ -650,12 +687,17 @@ impl Mc {
             let r = tile.to;
             let title = tile.title.clone();
             let missing = tile.handle.is_none();
+            let header = if self.switch_only {
+                SWITCH_HEADER * self.controls_scale()
+            } else {
+                0.0
+            };
             self.card(
                 Rect {
                     x: r.x - 5.0 * dpi,
-                    y: r.y - 5.0 * dpi,
+                    y: r.y - 5.0 * dpi - header,
                     w: r.w + 10.0 * dpi,
-                    h: r.h + 34.0 * dpi,
+                    h: r.h + 34.0 * dpi + header,
                 },
                 12.0 * dpi,
                 Color {
@@ -745,6 +787,9 @@ impl Mc {
             .or(Some(0));
         self.switch_selection = next;
         self.hover = None;
+        self.pointer_tile = None;
+        self.close_button = None;
+        self.close_pressed = None;
         if let Ok(children) = self.popup.content.Children() {
             let _ = children.RemoveAll();
             let _ = children.InsertAtTop(&self.highlight);
@@ -861,8 +906,8 @@ impl Mc {
         go().ok()
     }
 
-    fn card(&self, r: Rect, radius: f32, c: Color) {
-        let go = || -> windows_core::Result<()> {
+    fn card(&self, r: Rect, radius: f32, c: Color) -> Option<SpriteVisual> {
+        let go = || -> windows_core::Result<SpriteVisual> {
             let v = self.comp.CreateSpriteVisual()?;
             v.SetSize(Vector2 { X: r.w, Y: r.h })?;
             v.SetOffset(Vector3 {
@@ -880,9 +925,10 @@ impl Mc {
             let clip = self.comp.CreateGeometricClip()?;
             clip.SetGeometry(&g)?;
             v.SetClip(&clip)?;
-            self.popup.content.Children()?.InsertAtTop(&v)
+            self.popup.content.Children()?.InsertAtTop(&v)?;
+            Ok(v)
         };
-        let _ = go();
+        go().ok()
     }
 
     fn draw_desktops(&mut self) {
@@ -966,11 +1012,94 @@ impl Mc {
         self.plus = Some(pr);
     }
 
+    fn controls_scale(&self) -> f32 {
+        switch_controls_scale(self.tiles.len(), self.popup.rect.3, self.dpi)
+    }
+
+    fn close_hit(&self, x: f32, y: f32) -> Option<&Tile> {
+        self.pointer_tile
+            .and_then(|i| self.tiles.get(i))
+            .filter(|tile| {
+                self.close_button.is_some()
+                    && contains(switch_close_rect(tile.to, self.controls_scale()), x, y)
+            })
+            .filter(|tile| tile.still_open())
+    }
+
+    fn set_pointer_tile(&mut self, index: Option<usize>, x: f32, y: f32) {
+        if !self.switch_only {
+            return;
+        }
+        let hot = index
+            .and_then(|i| self.tiles.get(i))
+            .is_some_and(|tile| contains(switch_close_rect(tile.to, self.controls_scale()), x, y));
+        if index != self.pointer_tile {
+            if let Some((background, glyph)) = self.close_button.take() {
+                if let Ok(children) = self.popup.content.Children() {
+                    let _ = children.Remove(&background);
+                    let _ = children.Remove(&glyph);
+                }
+            }
+            self.pointer_tile = index;
+            self.close_hot = !hot;
+            if let Some(r) =
+                index.map(|i| switch_close_rect(self.tiles[i].to, self.controls_scale()))
+            {
+                let px = (20.0 * self.dpi).min(r.h * 0.85).round() as i32;
+                if let Some(background) = self.card(r, 7.0 * self.dpi, Color::default()) {
+                    let style = Style { px, weight: 700 };
+                    let (_, height) = measure("×", &style);
+                    if let Some(glyph) = self.put_text(
+                        "×",
+                        px,
+                        700,
+                        r.x,
+                        r.y + (r.h - height as f32) / 2.0,
+                        r.w,
+                        1.0,
+                    ) {
+                        self.close_button = Some((background, glyph));
+                    } else if let Ok(children) = self.popup.content.Children() {
+                        let _ = children.Remove(&background);
+                    }
+                }
+            }
+        }
+        if hot != self.close_hot {
+            self.close_hot = hot;
+            if let Some((background, _)) = &self.close_button {
+                let c = if hot {
+                    Color {
+                        A: 255,
+                        R: 189,
+                        G: 38,
+                        B: 54,
+                    }
+                } else {
+                    Color {
+                        A: 248,
+                        R: 43,
+                        G: 51,
+                        B: 65,
+                    }
+                };
+                if let Ok(brush) = self.comp.CreateColorBrushWithColor(c) {
+                    let _ = background.SetBrush(&brush);
+                }
+            }
+        }
+    }
+
     fn tile_at(&self, x: f32, y: f32) -> Option<usize> {
         self.tiles.iter().position(|tile| {
             if self.done {
                 let r = tile.to;
-                x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h + 25.0 * self.dpi
+                let header = if self.switch_only {
+                    SWITCH_HEADER * self.controls_scale()
+                } else {
+                    0.0
+                };
+                x >= r.x && x < r.x + r.w && y >= r.y - header && y < r.y + r.h + 25.0 * self.dpi
             } else {
                 tile.last_rect.is_some_and(|(l, t, r, b)| {
                     x >= l as f32 && x < r as f32 && y >= t as f32 && y < b as f32
@@ -987,14 +1116,19 @@ impl Mc {
         match i.map(|i| self.tiles[i].to) {
             Some(r) if self.done => {
                 let pad = 7.0 * self.dpi;
+                let header = if self.switch_only {
+                    SWITCH_HEADER * self.controls_scale()
+                } else {
+                    0.0
+                };
                 let go = || -> windows_core::Result<()> {
                     self.highlight.SetSize(Vector2 {
                         X: r.w + 2.0 * pad,
-                        Y: r.h + 2.0 * pad + 22.0 * self.dpi,
+                        Y: r.h + header + 2.0 * pad + 22.0 * self.dpi,
                     })?;
                     self.highlight.SetOffset(Vector3 {
                         X: r.x - pad,
-                        Y: r.y - pad,
+                        Y: r.y - pad - header,
                         Z: 0.0,
                     })?;
                     self.highlight.SetBrush(
@@ -1005,7 +1139,7 @@ impl Mc {
                     let g = self.comp.CreateRoundedRectangleGeometry()?;
                     g.SetSize(Vector2 {
                         X: r.w + 2.0 * pad,
-                        Y: r.h + 2.0 * pad + 22.0 * self.dpi,
+                        Y: r.h + header + 2.0 * pad + 22.0 * self.dpi,
                     })?;
                     g.SetCornerRadius(Vector2 {
                         X: 10.0 * self.dpi,
@@ -1033,6 +1167,35 @@ unsafe extern "system" fn ctl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+fn pointer_position(lp: LPARAM) -> (f32, f32) {
+    ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32)
+}
+
+fn force_quit(window: isize, pid: u32, path: String, title: String) {
+    let prompt = HSTRING::from(format!(
+        "{}\n\n{}",
+        title,
+        prefs::tr("Force quit this app? Unsaved changes may be lost.")
+    ));
+    let error = HSTRING::from(prefs::tr("Windows could not force quit this app."));
+    std::thread::spawn(move || unsafe {
+        if MessageBoxW(
+            None,
+            &prompt,
+            w!("Azr"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND,
+        ) != IDYES
+        {
+            return;
+        }
+        let mut current_pid = 0;
+        GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut current_pid));
+        if current_pid == pid && azr_platform::process::force_quit_windows(&[window], &path) == 0 {
+            let _ = MessageBoxW(None, &error, w!("Azr"), MB_OK | MB_ICONWARNING);
+        }
+    });
 }
 
 unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1065,13 +1228,53 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let (x, y) = ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32);
+            let (x, y) = pointer_position(lp);
             with_mc(|m| {
-                if m.switch_selection.is_none() {
-                    let i = m.tile_at(x, y);
-                    m.set_hover(i);
+                let tile = m.tile_at(x, y);
+                if m.switch_only && !m.tracking_pointer {
+                    let mut cursor = windows::Win32::Foundation::POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() && WindowFromPoint(cursor) == hwnd {
+                        m.tracking_pointer = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        })
+                        .is_ok();
+                    }
+                }
+                m.set_pointer_tile(tile, x, y);
+                m.set_hover(tile.or(m.switch_selection));
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            with_mc(|m| {
+                m.tracking_pointer = false;
+                m.set_pointer_tile(None, 0.0, 0.0);
+                if m.switch_only {
+                    m.set_hover(m.switch_selection);
                 }
             });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = pointer_position(lp);
+            with_mc(|m| m.close_pressed = m.close_hit(x, y).map(|tile| tile.hwnd));
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = pointer_position(lp);
+            let target = with_mc(|m| {
+                let tile = m.close_hit(x, y)?;
+                azr_platform::process::force_quit_supported_image(&tile.path)
+                    .then(|| (tile.hwnd, tile.pid, tile.path.clone(), tile.title.clone()))
+            })
+            .flatten();
+            if let Some((window, pid, path, title)) = target {
+                close();
+                force_quit(window, pid, path, title);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
@@ -1125,7 +1328,19 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let (x, y) = ((lp.0 as i16) as f32, ((lp.0 >> 16) as i16) as f32);
+            let (x, y) = pointer_position(lp);
+            let handled = with_mc(|m| {
+                let pressed = m.close_pressed.take();
+                let hit = m.close_hit(x, y).map(|tile| tile.hwnd);
+                if let Some(window) = pressed.filter(|window| Some(*window) == hit) {
+                    focus::request_close(window);
+                }
+                pressed.is_some() || hit.is_some()
+            })
+            .unwrap_or(false);
+            if handled {
+                return LRESULT(0);
+            }
             let in_r = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
             let desk = with_mc(|m| {
                 if let Some(p) = m.plus.filter(|p| in_r(p)) {
@@ -1189,6 +1404,31 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::{next_live_selection, switch_grid, switch_panel};
+
+    #[test]
+    fn switch_close_button_fits_above_preview_without_touching_other_tiles() {
+        for (screen, dpi) in [((600, 480), 2.0), ((1920, 1080), 1.0)] {
+            for count in [1, 8, 40] {
+                let (_, _, w, h) = switch_panel(count, screen, dpi);
+                let previews = switch_grid(&vec![(480.0, 300.0); count], (w, h), dpi);
+                for preview in previews.iter().copied() {
+                    let button = super::switch_close_rect(
+                        preview,
+                        super::switch_controls_scale(count, h, dpi),
+                    );
+                    assert!(button.x >= 0.0 && button.y >= 0.0);
+                    assert!(button.x + button.w <= preview.x + preview.w + 0.01);
+                    assert!(button.y + button.h <= preview.y);
+                    assert!(previews.iter().all(|other| {
+                        button.x >= other.x + other.w
+                            || other.x >= button.x + button.w
+                            || button.y >= other.y + other.h
+                            || other.y >= button.y + button.h
+                    }));
+                }
+            }
+        }
+    }
 
     #[test]
     fn switch_panel_is_centered_and_bounded_on_small_and_large_displays() {

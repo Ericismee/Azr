@@ -357,6 +357,7 @@ const VI: &[(&str, &str)] = &[
     ("Microsoft Store…", "Microsoft Store…"),
     ("Force Quit Azr", "Buộc thoát Azr"),
     ("Force Quit", "Buộc thoát"),
+    ("Force quit this app? Unsaved changes may be lost.", "Buộc thoát ứng dụng này? Các thay đổi chưa lưu có thể bị mất."),
     ("Windows could not force quit this app.", "Windows không thể buộc thoát ứng dụng này."),
     ("Sleep", "Ngủ"),
     ("Cancel", "Hủy"),
