@@ -241,8 +241,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_DESTROY => {
             MAIN_WINDOW.store(0, Ordering::Relaxed);
-            crate::fx::restore_all();
-            taskbar::restore();
+            crate::release_all("main-window exit");
             remove_tray(hwnd);
             PostQuitMessage(0);
             LRESULT(0)

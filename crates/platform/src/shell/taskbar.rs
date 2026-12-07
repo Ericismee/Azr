@@ -181,7 +181,7 @@ fn park(h: HWND) {
     }
 }
 
-fn place_and_show(h: HWND, rect: Option<Rect>) {
+fn restore_window(h: HWND, rect: Option<Rect>, visible: bool) -> bool {
     unsafe {
         if let Some(r) = rect {
             let _ = SetWindowPos(
@@ -194,7 +194,9 @@ fn place_and_show(h: HWND, rect: Option<Rect>) {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
-        let _ = ShowWindow(h, SW_SHOW);
+        let _ = ShowWindow(h, if visible { SW_SHOW } else { SW_HIDE });
+        IsWindowVisible(h).as_bool() == visible
+            && (!visible || rect_of(h).is_some_and(|r| r.is_placed()))
     }
 }
 
@@ -230,12 +232,10 @@ pub fn restore_marker(m: &Marker) -> bool {
             ABS_ALWAYSONTOP
         },
     );
-    place_and_show(p, m.primary);
-    let mut ok =
-        unsafe { IsWindowVisible(p).as_bool() } && rect_of(p).is_some_and(|r| r.is_placed());
+    let mut ok = restore_window(p, m.primary, m.primary_visible);
     for s in secondaries() {
-        place_and_show(s, m.secondary_rect(s.0 as isize));
-        ok &= unsafe { IsWindowVisible(s).as_bool() } && rect_of(s).is_some_and(|r| r.is_placed());
+        let id = s.0 as isize;
+        ok &= restore_window(s, m.secondary_rect(id), !m.hidden_secondaries.contains(&id));
     }
     ok
 }
@@ -272,12 +272,17 @@ pub fn hide(marker_path: &Path, guard_exe: &Path) -> Result<(), String> {
     let pid = std::process::id();
 
     let mut m = Marker::new(abm_get_state(p), pid);
+    m.primary_visible = unsafe { IsWindowVisible(p).as_bool() };
     m.primary = rect_of(p)
         .filter(|r| r.is_placed())
         .or_else(|| abm_taskbar_pos(p).filter(|r| r.is_placed()));
     for s in secondaries() {
+        let id = s.0 as isize;
+        if unsafe { !IsWindowVisible(s).as_bool() } {
+            m.hidden_secondaries.push(id);
+        }
         if let Some(r) = rect_of(s).filter(|r| r.is_placed()) {
-            m.secondaries.push((s.0 as isize, r));
+            m.secondaries.push((id, r));
         }
     }
 

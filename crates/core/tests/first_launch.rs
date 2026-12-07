@@ -17,7 +17,7 @@ fn fresh_settings_match_the_desktop_preset_without_changing_legacy_defaults() {
         (fresh.widget_style, fresh.launchpad_icon, fresh.main_display),
         (1, 1, 0)
     );
-    assert!(fresh.takeover && fresh.notch_enabled && fresh.overview_alt_tab);
+    assert!(!fresh.takeover && fresh.notch_enabled && fresh.overview_alt_tab);
     assert!(!fresh.quick_power_actions && !fresh.clipboard_history && !fresh.autostart);
     assert_eq!(Settings::parse(&fresh.serialize()), fresh);
     assert_eq!(Settings::parse("dock_size=62").dock_size, 62);

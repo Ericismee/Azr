@@ -17,7 +17,9 @@ pub struct Marker {
     pub abstate: i32,
     pub pid: u32,
     pub primary: Option<Rect>,
+    pub primary_visible: bool,
     pub secondaries: Vec<(isize, Rect)>,
+    pub hidden_secondaries: Vec<isize>,
 }
 
 impl Marker {
@@ -26,7 +28,9 @@ impl Marker {
             abstate,
             pid,
             primary: None,
+            primary_visible: true,
             secondaries: Vec::new(),
+            hidden_secondaries: Vec::new(),
         }
     }
 
@@ -37,6 +41,14 @@ impl Marker {
                 "primary={},{},{},{}\n",
                 r.left, r.top, r.right, r.bottom
             ));
+        }
+        if !self.primary_visible {
+            s.push_str("primary_visible=false\n");
+        }
+        let mut hidden = self.hidden_secondaries.clone();
+        hidden.sort_unstable();
+        for hwnd in hidden {
+            s.push_str(&format!("secondary_hidden={hwnd}\n"));
         }
         let mut sec = self.secondaries.clone();
         sec.sort_by_key(|(h, _)| *h);
@@ -53,7 +65,9 @@ impl Marker {
         let mut abstate = -1;
         let mut pid = None;
         let mut primary = None;
+        let mut primary_visible = true;
         let mut secondaries = Vec::new();
+        let mut hidden_secondaries = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if let Some(v) = line.strip_prefix("abstate=") {
@@ -62,6 +76,10 @@ impl Marker {
                 pid = Some(v.parse().ok()?);
             } else if let Some(v) = line.strip_prefix("primary=") {
                 primary = Some(parse_rect(v.split(',').collect::<Vec<_>>().as_slice())?);
+            } else if let Some(v) = line.strip_prefix("primary_visible=") {
+                primary_visible = v.parse().ok()?;
+            } else if let Some(v) = line.strip_prefix("secondary_hidden=") {
+                hidden_secondaries.push(v.parse().ok()?);
             } else if let Some(v) = line.strip_prefix("secondary=") {
                 let parts: Vec<&str> = v.split(',').collect();
                 let (h, rest) = parts.split_first()?;
@@ -72,7 +90,9 @@ impl Marker {
             abstate,
             pid: pid?,
             primary,
+            primary_visible,
             secondaries,
+            hidden_secondaries,
         })
     }
 
@@ -114,6 +134,8 @@ mod tests {
                 right: 1920,
                 bottom: 1080,
             }),
+            primary_visible: false,
+            hidden_secondaries: vec![900],
             secondaries: vec![
                 (
                     900,
@@ -144,6 +166,8 @@ mod tests {
         assert_eq!(back.abstate, 2);
         assert_eq!(back.pid, 4242);
         assert_eq!(back.primary, m.primary);
+        assert!(!back.primary_visible);
+        assert_eq!(back.hidden_secondaries, vec![900]);
         assert_eq!(
             back.secondary_rect(100),
             Some(Rect {
@@ -182,6 +206,8 @@ mod tests {
     fn unknown_state_defaults_to_negative() {
         let m = Marker::parse("pid=7\n").unwrap();
         assert_eq!(m.abstate, -1);
+        assert!(m.primary_visible);
+        assert!(m.hidden_secondaries.is_empty());
         assert!(m.primary.is_none());
     }
 

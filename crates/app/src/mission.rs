@@ -98,6 +98,7 @@ struct Tile {
     hwnd: isize,
     pid: u32,
     path: String,
+    preview_size: (f32, f32),
     handle: Option<isize>,
     from: Rect,
     to: Rect,
@@ -233,6 +234,7 @@ fn show_mode(switch_only: bool) {
                 m.t0 = Instant::now();
                 if m.switch_only {
                     m.done = true;
+                    m.place_switch_thumbnails();
                     m.draw_window_labels();
                     m.queue_switch_icons();
                     unsafe {
@@ -373,26 +375,18 @@ pub fn close() {
     }
 }
 
-fn switch_grid(count: usize, (width, height): (i32, i32), dpi: f32) -> Vec<Rect> {
+fn switch_grid(sizes: &[(f32, f32)], (width, height): (i32, i32), dpi: f32) -> Vec<Rect> {
     let (width, height) = (width as f32, height as f32);
-    let (w, h, gap, label) = (160.0 * dpi, 76.0 * dpi, 18.0 * dpi, 32.0 * dpi);
-    let max_width = width * 0.88;
-    let max_columns = ((max_width + gap) / (w + gap)).floor().max(1.0) as usize;
-    let columns =
-        ((count as f32 * 2.0).sqrt().ceil() as usize).clamp(1, count.min(max_columns).max(1));
-    let rows = count.div_ceil(columns);
-    let frame_w = (columns as f32 * (w + gap) - gap).min(max_width);
-    let frame_h = (rows as f32 * (h + label + gap) - gap).min(height * 0.82);
     grid(
-        &vec![(w, h); count],
+        sizes,
         Rect {
-            x: (width - frame_w) / 2.0,
-            y: (height - frame_h) / 2.0,
-            w: frame_w,
-            h: frame_h,
+            x: width * 0.065,
+            y: height * 0.10,
+            w: width * 0.87,
+            h: height * 0.80,
         },
-        gap,
-        label,
+        22.0 * dpi,
+        35.0 * dpi,
     )
 }
 
@@ -402,7 +396,7 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
     let (ox, oy) = display.origin();
     let mut look = prefs::look(prefs::Role::Dark);
     look.blur_sigma = look.blur_sigma.clamp(12.0, 20.0);
-    look.tint = [72, 16, 20, 30];
+    look.tint = [if switch_only { 48 } else { 72 }, 16, 20, 30];
     let base = azr_ui::glass::GlassParams::dark((10.0, 10.0), 0.0);
     let mut popup = Popup::new_with(
         comp,
@@ -422,19 +416,26 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
     let mut tiles = Vec::new();
     let mut sizes = Vec::new();
     for w in &wins {
-        let handle = if switch_only || focus::is_minimized(w.hwnd) {
+        let handle = if focus::is_minimized(w.hwnd) {
             None
         } else {
             thumbnail::register(dst, w.hwnd)
         };
         let size = handle.and_then(thumbnail::source_size);
-        let (sw, sh) = size.unwrap_or(if switch_only { (160, 96) } else { (480, 300) });
+        let (sw, sh) = size.unwrap_or((480, 300));
         let (fx, fy, fw, fh) = if size.is_some() {
             snapshot::frame_rect(w.hwnd).unwrap_or((ox, oy, sw, sh))
         } else {
             (ox, oy, sw, sh)
         };
-        sizes.push((sw as f32, sh as f32));
+        let (preview_w, preview_h) = (sw as f32, sh as f32);
+        let factor = if switch_only {
+            (720.0 * dpi / preview_w.max(preview_h)).min(1.0)
+        } else {
+            1.0
+        };
+        let preview_size = (preview_w * factor, preview_h * factor);
+        sizes.push(preview_size);
         let title = if switch_only || w.name.is_empty() {
             w.title.clone()
         } else {
@@ -448,6 +449,7 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
             hwnd: w.hwnd,
             pid,
             path: w.path.clone(),
+            preview_size,
             handle: handle.filter(|handle| {
                 if size.is_none() {
                     thumbnail::unregister(*handle);
@@ -477,7 +479,7 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
         return Ok(None);
     }
     let g = if switch_only {
-        switch_grid(tiles.len(), screen, dpi)
+        switch_grid(&sizes, screen, dpi)
     } else {
         let margin = (60.0 * dpi).min(screen.0 as f32 / 8.0);
         let top = 124.0 * dpi;
@@ -608,6 +610,23 @@ impl Mc {
                     0.75,
                 );
             }
+            if self.switch_only {
+                self.card(
+                    Rect {
+                        x: r.x,
+                        y: r.y + r.h + 4.0 * dpi,
+                        w: r.w,
+                        h: 22.0 * dpi,
+                    },
+                    7.0 * dpi,
+                    Color {
+                        A: 190,
+                        R: 17,
+                        G: 22,
+                        B: 32,
+                    },
+                );
+            }
             let _ = self.put_text(
                 &title,
                 (12.0 * dpi) as i32,
@@ -617,6 +636,24 @@ impl Mc {
                 r.w,
                 0.95,
             );
+        }
+    }
+
+    fn place_switch_thumbnails(&mut self) {
+        for tile in &self.tiles {
+            if let Some(handle) = tile.handle {
+                let r = tile.to;
+                thumbnail::place(
+                    handle,
+                    (
+                        r.x.round() as i32,
+                        r.y.round() as i32,
+                        (r.x + r.w).round() as i32,
+                        (r.y + r.h).round() as i32,
+                    ),
+                    255,
+                );
+            }
         }
     }
 
@@ -632,11 +669,8 @@ impl Mc {
         if self.tiles.is_empty() {
             return true;
         }
-        let rects = switch_grid(
-            self.tiles.len(),
-            (self.popup.rect.2, self.popup.rect.3),
-            self.dpi,
-        );
+        let sizes: Vec<_> = self.tiles.iter().map(|tile| tile.preview_size).collect();
+        let rects = switch_grid(&sizes, (self.popup.rect.2, self.popup.rect.3), self.dpi);
         for (tile, rect) in self.tiles.iter_mut().zip(rects) {
             tile.to = rect;
         }
@@ -649,6 +683,7 @@ impl Mc {
             let _ = children.RemoveAll();
             let _ = children.InsertAtTop(&self.highlight);
         }
+        self.place_switch_thumbnails();
         self.draw_window_labels();
         self.queue_switch_icons();
         self.set_hover(next);
@@ -667,7 +702,7 @@ impl Mc {
             );
         });
         let mut seen = HashSet::new();
-        for tile in &self.tiles {
+        for tile in self.tiles.iter().filter(|tile| tile.handle.is_none()) {
             if seen.insert(&tile.path) {
                 let _ = worker.requests.send(tile.path.clone());
             }
@@ -688,7 +723,11 @@ impl Mc {
                 let brush = self.comp.CreateSurfaceBrushWithSurface(&surface)?;
                 brush.SetStretch(CompositionStretch::Uniform)?;
                 let children = self.popup.content.Children()?;
-                for tile in self.tiles.iter().filter(|tile| tile.path == path) {
+                for tile in self
+                    .tiles
+                    .iter()
+                    .filter(|tile| tile.path == path && tile.handle.is_none())
+                {
                     let r = tile.to;
                     let size = (48.0 * self.dpi).min(r.h * 0.8).min(r.w * 0.8);
                     let icon = self.comp.CreateSpriteVisual()?;
@@ -1077,11 +1116,14 @@ mod tests {
     use super::{next_live_selection, switch_grid};
 
     #[test]
-    fn switch_grid_places_short_lists_in_one_row() {
-        let tiles = switch_grid(3, (1920, 1080), 1.0);
+    fn switch_grid_preserves_window_preview_aspects() {
+        let sizes = [(720.0, 405.0), (400.0, 600.0), (720.0, 450.0)];
+        let tiles = switch_grid(&sizes, (1920, 1080), 1.0);
         assert_eq!(tiles.len(), 3);
-        assert_eq!(tiles[0].y, tiles[2].y);
-        assert!(tiles[0].x < tiles[1].x && tiles[1].x < tiles[2].x);
+        for (tile, (w, h)) in tiles.iter().zip(sizes) {
+            assert!((tile.w / tile.h - w / h).abs() < 0.001);
+            assert!(tile.x >= 0.0 && tile.y >= 0.0 && tile.x + tile.w <= 1920.0);
+        }
     }
 
     #[test]

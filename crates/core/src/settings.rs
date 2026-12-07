@@ -452,7 +452,6 @@ impl Default for Settings {
 impl Settings {
     pub fn first_launch() -> Self {
         Self {
-            takeover: true,
             notch: Behavior::Overlay,
             theme: Theme::Dark,
             lang: Lang::En,

@@ -42,27 +42,39 @@ pub fn score(query: &str, name: &str) -> Option<u32> {
 }
 
 pub fn rank(query: &str, names: &[String], limit: usize) -> Vec<usize> {
-    rank_with_usage(query, names, limit, |_| 0)
+    rank_apps(query, names, limit, |_| 0, |_| 0)
 }
 
-pub fn rank_with_usage(
+pub fn rank_apps(
     query: &str,
     names: &[String],
     limit: usize,
+    priority: impl Fn(usize) -> u8,
     usage: impl Fn(usize) -> u32,
 ) -> Vec<usize> {
-    let mut v: Vec<(usize, u32, u32)> = names
+    let mut v: Vec<(usize, u32, u32, u8)> = names
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| score(query, n).map(|s| (i, s, usage(i).min(65))))
+        .filter_map(|(i, name)| {
+            let score = score(query, name)?;
+            let source = priority(i);
+            // App titles often start with a vendor, e.g. Google Chrome.
+            let relevance = if source > 0 && (701..=800).contains(&score) {
+                870 - (800 - score) / 2
+            } else {
+                score
+            };
+            Some((i, relevance, usage(i).min(65), source))
+        })
         .collect();
     v.sort_by(|a, b| {
         (b.1 == 1000)
             .cmp(&(a.1 == 1000))
+            .then_with(|| b.3.cmp(&a.3))
             .then_with(|| (b.1 + b.2).cmp(&(a.1 + a.2)))
             .then_with(|| names[a.0].to_lowercase().cmp(&names[b.0].to_lowercase()))
     });
-    v.into_iter().take(limit).map(|(i, _, _)| i).collect()
+    v.into_iter().take(limit).map(|(i, _, _, _)| i).collect()
 }
 
 #[cfg(test)]
@@ -75,9 +87,39 @@ fn usage_promotes_matches_but_never_hides_an_exact_match() {
         "Word".into(),
     ];
     let boost = |i| if i == 2 || i == 3 { 60 } else { 0 };
-    assert_eq!(rank_with_usage("Brave", &names, 4, boost)[..2], [1, 2]);
-    assert_eq!(rank_with_usage("Bra", &names, 4, boost)[0], 2);
-    assert!(!rank_with_usage("Bra", &names, 4, boost).contains(&3));
+    assert_eq!(rank_apps("Brave", &names, 4, |_| 1, boost)[..2], [1, 2]);
+    assert_eq!(rank_apps("Bra", &names, 4, |_| 1, boost)[0], 2);
+    assert!(!rank_apps("Bra", &names, 4, |_| 1, boost).contains(&3));
+}
+
+#[cfg(test)]
+#[test]
+fn registered_apps_outrank_unregistered_prefix_matches_without_hiding_exact_exes() {
+    let names = ["chcon", "chmod", "Google Chrome", "ChatGPT"].map(str::to_string);
+    let registered = |i| u8::from(i >= 2);
+    assert_eq!(rank_apps("ch", &names, 4, registered, |_| 0)[..2], [3, 2]);
+    assert_eq!(
+        rank_apps("ch", &names, 4, registered, |i| if i == 2 { 65 } else { 0 })[0],
+        2
+    );
+    assert_eq!(rank_apps("chrom", &names, 4, registered, |_| 0)[0], 2);
+    assert_eq!(rank_apps("chmod", &names, 4, registered, |_| 0)[0], 1);
+}
+
+#[cfg(test)]
+#[test]
+fn regular_apps_take_precedence_over_system_helpers_for_short_queries() {
+    let names = [
+        "chcon",
+        "Character Map",
+        "Check for Updates",
+        "Google Chrome",
+        "ChatGPT",
+    ]
+    .map(str::to_string);
+    let priority = |i| [0, 1, 1, 2, 2][i];
+    assert_eq!(rank_apps("ch", &names, 5, priority, |_| 0)[..2], [4, 3]);
+    assert_eq!(rank_apps("character map", &names, 5, priority, |_| 0)[0], 1);
 }
 
 pub fn eval(expr: &str) -> Option<f64> {

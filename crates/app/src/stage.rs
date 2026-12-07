@@ -310,7 +310,7 @@ fn parked_file() -> std::path::PathBuf {
 
 pub fn shutdown() {
     with(|s| s.deactivate());
-    azr_platform::desktopicons::set_visible(true);
+    azr_platform::desktopicons::restore();
 }
 
 pub fn is_active() -> bool {

@@ -872,12 +872,31 @@ impl Spot {
                 )
             })
             .collect();
-        let mut matches = search::rank_with_usage(needle, &self.names, max, |i| {
-            boosts
-                .get(azr_core::dock::items::key_of(&self.apps[i].path).as_str())
-                .copied()
-                .unwrap_or(0)
-        })
+        let mut matches = search::rank_apps(
+            needle,
+            &self.names,
+            max,
+            |i| {
+                let app = &self.apps[i];
+                if !app.listed {
+                    0
+                } else {
+                    match appcat::guess(&app.name, &app.path) {
+                        appcat::Cat::System | appcat::Cat::Utility => 1,
+                        _ => 2,
+                    }
+                }
+            },
+            |i| {
+                if boosts.is_empty() {
+                    return 0;
+                }
+                boosts
+                    .get(azr_core::dock::items::key_of(&self.apps[i].path).as_str())
+                    .copied()
+                    .unwrap_or(0)
+            },
+        )
         .into_iter()
         .map(|i| self.apps[i].clone())
         .collect::<Vec<_>>();
@@ -932,7 +951,12 @@ impl Spot {
                         self.rows.push(Row {
                             kind: RKind::App,
                             title: app.name,
-                            sub: prefs::tr("Applications").to_string(),
+                            sub: prefs::tr(if app.listed {
+                                "Applications"
+                            } else {
+                                "Other executables"
+                            })
+                            .to_string(),
                             path: app.path,
                         });
                     }
