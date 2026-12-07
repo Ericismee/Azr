@@ -3240,7 +3240,7 @@ unsafe extern "system" fn spot_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         s.select_app_grid(None);
                         return true;
                     }
-                    if s.mode != Mode::Search {
+                    if !matches!(s.mode, Mode::Search | Mode::Apps) {
                         s.set_mode(Mode::Search);
                         return true;
                     }

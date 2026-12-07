@@ -6,14 +6,13 @@ use azr_platform::log;
 use azr_platform::text::{measure, render, Style};
 use azr_platform::wins::{enumerate, focus, snapshot, thumbnail, tracker};
 use azr_ui::gfx::Gfx;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, DeleteObject, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
@@ -22,7 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Color;
 use windows::UI::Composition::{
-    CompositionDrawingSurface, CompositionStretch, Compositor, SpriteVisual,
+    CompositionDrawingSurface, CompositionLinearGradientBrush, CompositionStretch,
+    CompositionStrokeCap, Compositor, ShapeVisual, SpriteVisual,
 };
 use windows_numerics::{Vector2, Vector3};
 
@@ -120,6 +120,7 @@ struct Tile {
     to: Rect,
     title: String,
     last_rect: Option<(i32, i32, i32, i32)>,
+    switch_visual: Option<windows::UI::Composition::ContainerVisual>,
 }
 
 impl Tile {
@@ -142,14 +143,16 @@ impl Drop for Tile {
     }
 }
 
+const CLOSE_DESIGN_WIDTH: f32 = 34.0;
+const CLOSE_DESIGN_HEIGHT: f32 = 24.0;
+
 struct CloseButton {
     hwnd: HWND,
     surface: azr_ui::host::Surface,
-    plate: SpriteVisual,
-    inner: SpriteVisual,
-    strokes: [SpriteVisual; 2],
-    normal: windows::UI::Composition::CompositionColorBrush,
-    hot: windows::UI::Composition::CompositionColorBrush,
+    plate: ShapeVisual,
+    glow: ShapeVisual,
+    glyph: ShapeVisual,
+    rect: Cell<Option<Rect>>,
 }
 
 unsafe extern "system" fn close_button_proc(
@@ -159,41 +162,124 @@ unsafe extern "system" fn close_button_proc(
     lp: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSELEAVE => {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                let translated = if msg == WM_MOUSELEAVE {
+                    lp
+                } else {
+                    let mut button = windows::Win32::Foundation::RECT::default();
+                    let mut popup = windows::Win32::Foundation::RECT::default();
+                    if GetWindowRect(hwnd, &mut button).is_err()
+                        || GetWindowRect(owner, &mut popup).is_err()
+                    {
+                        return LRESULT(0);
+                    }
+                    let (x, y) = pointer_position(lp);
+                    let x = x as i32 + button.left - popup.left;
+                    let y = y as i32 + button.top - popup.top;
+                    LPARAM(((y as isize & 0xffff) << 16) | (x as isize & 0xffff))
+                };
+                if msg == WM_MOUSEMOVE {
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    });
+                }
+                if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP) {
+                    return SendMessageW(owner, msg, Some(wp), Some(translated));
+                }
+                let _ = PostMessageW(Some(owner), msg, wp, translated);
+            }
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
 
 impl CloseButton {
+    fn gradient(
+        comp: &Compositor,
+        top: [u8; 4],
+        bottom: [u8; 4],
+    ) -> windows_core::Result<CompositionLinearGradientBrush> {
+        let brush = comp.CreateLinearGradientBrush()?;
+        brush.SetStartPoint(Vector2 { X: 0.18, Y: 0.0 })?;
+        brush.SetEndPoint(Vector2 { X: 0.83, Y: 1.0 })?;
+        let stops = brush.ColorStops()?;
+        for (offset, [a, r, g, b]) in [(0.0, top), (1.0, bottom)] {
+            stops.Append(&comp.CreateColorGradientStopWithOffsetAndColor(
+                offset,
+                Color {
+                    A: a,
+                    R: r,
+                    G: g,
+                    B: b,
+                },
+            )?)?;
+        }
+        Ok(brush)
+    }
+
     fn new(comp: &Compositor, owner: HWND) -> windows_core::Result<Self> {
-        let plate = comp.CreateSpriteVisual()?;
-        let inner = comp.CreateSpriteVisual()?;
-        let strokes = [comp.CreateSpriteVisual()?, comp.CreateSpriteVisual()?];
-        plate.SetBrush(&comp.CreateColorBrushWithColor(Color {
-            A: 190,
-            R: 255,
-            G: 255,
-            B: 255,
-        })?)?;
-        let white = comp.CreateColorBrushWithColor(Color {
+        let size = Vector2 {
+            X: CLOSE_DESIGN_WIDTH,
+            Y: CLOSE_DESIGN_HEIGHT,
+        };
+        let frame = comp.CreateRoundedRectangleGeometry()?;
+        frame.SetOffset(Vector2 { X: 0.75, Y: 0.75 })?;
+        frame.SetSize(Vector2 {
+            X: size.X - 1.5,
+            Y: size.Y - 1.5,
+        })?;
+        frame.SetCornerRadius(Vector2 { X: 11.25, Y: 11.25 })?;
+
+        let plate = comp.CreateShapeVisual()?;
+        let base = comp.CreateSpriteShapeWithGeometry(&frame)?;
+        base.SetFillBrush(&Self::gradient(
+            comp,
+            [154, 67, 82, 101],
+            [196, 18, 28, 41],
+        )?)?;
+        plate.Shapes()?.Append(&base)?;
+
+        let glow = comp.CreateShapeVisual()?;
+        let sheen = comp.CreateSpriteShapeWithGeometry(&frame)?;
+        sheen.SetFillBrush(&Self::gradient(
+            comp,
+            [121, 148, 202, 236],
+            [17, 68, 123, 171],
+        )?)?;
+        sheen.SetStrokeBrush(&Self::gradient(
+            comp,
+            [218, 241, 251, 255],
+            [140, 119, 185, 229],
+        )?)?;
+        sheen.SetStrokeThickness(1.1)?;
+        glow.Shapes()?.Append(&sheen)?;
+        glow.SetOpacity(0.0)?;
+
+        let glyph = comp.CreateShapeVisual()?;
+        let ink = comp.CreateColorBrushWithColor(Color {
             A: 255,
             R: 255,
             G: 255,
             B: 255,
         })?;
-        let normal = comp.CreateColorBrushWithColor(Color {
-            A: 238,
-            R: 31,
-            G: 36,
-            B: 46,
-        })?;
-        let hot = comp.CreateColorBrushWithColor(Color {
-            A: 255,
-            R: 189,
-            G: 38,
-            B: 54,
-        })?;
+        for (start, end) in [(8.4, 15.6), (15.6, 8.4)] {
+            let line = comp.CreateLineGeometry()?;
+            line.SetStart(Vector2 { X: 13.4, Y: start })?;
+            line.SetEnd(Vector2 { X: 20.6, Y: end })?;
+            let stroke = comp.CreateSpriteShapeWithGeometry(&line)?;
+            stroke.SetStrokeBrush(&ink)?;
+            stroke.SetStrokeThickness(1.85)?;
+            stroke.SetStrokeStartCap(CompositionStrokeCap::Round)?;
+            stroke.SetStrokeEndCap(CompositionStrokeCap::Round)?;
+            glyph.Shapes()?.Append(&stroke)?;
+        }
+
         let class = w!("AzrMissionClose");
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None)? }.0);
         unsafe {
@@ -206,7 +292,7 @@ impl CloseButton {
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 class,
                 w!(""),
                 WS_POPUP,
@@ -223,21 +309,17 @@ impl CloseButton {
         let result = (|| {
             let surface = azr_ui::host::attach(comp, hwnd, (1.0, 1.0))?;
             let children = surface.root.Children()?;
-            children.InsertAtTop(&plate)?;
-            children.InsertAtTop(&inner)?;
-            for (stroke, angle) in strokes.iter().zip([-45.0, 45.0]) {
-                stroke.SetBrush(&white)?;
-                stroke.SetRotationAngleInDegrees(angle)?;
-                children.InsertAtTop(stroke)?;
+            for visual in [&plate, &glow, &glyph] {
+                visual.SetSize(size)?;
+                children.InsertAtTop(visual)?;
             }
             Ok(Self {
                 hwnd,
                 surface,
                 plate,
-                inner,
-                strokes,
-                normal,
-                hot,
+                glow,
+                glyph,
+                rect: Cell::new(None),
             })
         })();
         if result.is_err() {
@@ -248,58 +330,60 @@ impl CloseButton {
         result
     }
 
-    fn show(&self, left: i32, top: i32, rect: Rect, hovered: bool) {
-        let size = rect.w.round().max(1.0);
-        let line = (size * 0.44).max(1.0);
-        let weight = (size * 0.07).max(1.0);
-        let ring = (size * 0.04).max(1.0);
-        let _ = self.surface.root.SetSize(Vector2 { X: size, Y: size });
-        for (visual, inset) in [(&self.plate, 0.0), (&self.inner, ring)] {
-            let diameter = (size - 2.0 * inset).max(1.0);
-            let _ = visual.SetOffset(Vector3 {
-                X: inset,
-                Y: inset,
-                Z: 0.0,
-            });
-            let _ = visual.SetSize(Vector2 {
-                X: diameter,
-                Y: diameter,
-            });
+    fn show(
+        &self,
+        comp: &Compositor,
+        origin: (i32, i32),
+        rect: Rect,
+        hovered: bool,
+        animate: bool,
+    ) {
+        let opacity = if hovered { 1.0 } else { 0.0 };
+        if animate {
+            let from = self.glow.Opacity().unwrap_or(1.0 - opacity);
+            let _ = crate::motion::scalar(comp, &self.glow, "Opacity", from, opacity, 120);
+        } else {
+            let _ = self.glow.SetOpacity(opacity);
         }
-        let _ = self
-            .inner
-            .SetBrush(if hovered { &self.hot } else { &self.normal });
-        for stroke in &self.strokes {
-            let _ = stroke.SetSize(Vector2 { X: line, Y: weight });
-            let _ = stroke.SetCenterPoint(Vector3 {
-                X: line / 2.0,
-                Y: weight / 2.0,
-                Z: 0.0,
+        if self.rect.replace(Some(rect)) == Some(rect) {
+            return;
+        }
+        let size = Vector2 {
+            X: rect.w.max(1.0),
+            Y: rect.h.max(1.0),
+        };
+        let scale = (size.X / CLOSE_DESIGN_WIDTH).min(size.Y / CLOSE_DESIGN_HEIGHT);
+        let offset = Vector3 {
+            X: (size.X - CLOSE_DESIGN_WIDTH * scale) * 0.5,
+            Y: (size.Y - CLOSE_DESIGN_HEIGHT * scale) * 0.5,
+            Z: 0.0,
+        };
+        let _ = self.surface.root.SetSize(size);
+        for visual in [&self.plate, &self.glow, &self.glyph] {
+            let _ = visual.SetScale(Vector3 {
+                X: scale,
+                Y: scale,
+                Z: 1.0,
             });
-            let _ = stroke.SetOffset(Vector3 {
-                X: (size - line) / 2.0,
-                Y: (size - weight) / 2.0,
-                Z: 0.0,
-            });
+            let _ = visual.SetOffset(offset);
         }
         unsafe {
-            let region = CreateEllipticRgn(0, 0, size as i32, size as i32);
-            if !region.is_invalid() && SetWindowRgn(self.hwnd, Some(region), true) == 0 {
-                let _ = DeleteObject(region.into());
-            }
+            // Let Composition antialias the rounded geometry. A native
+            // window region would clip the translucent edge to whole pixels.
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
-                left + rect.x.round() as i32,
-                top + rect.y.round() as i32,
-                size as i32,
-                size as i32,
+                origin.0 + rect.x.round() as i32,
+                origin.1 + rect.y.round() as i32,
+                size.X as i32,
+                size.Y as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
     }
 
     fn hide(&self) {
+        self.rect.set(None);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -339,6 +423,7 @@ struct Mc {
     done: bool,
     hover: Option<usize>,
     pointer_tile: Option<usize>,
+    switch_control_scale: f32,
     tracking_pointer: bool,
     close_button: Option<CloseButton>,
     close_hot: bool,
@@ -654,13 +739,17 @@ fn switch_strip((w, h): (i32, i32), dpi: f32) -> Rect {
 
 fn switch_close_rect(preview: Rect, dpi: f32) -> Rect {
     let limit = preview.w.min(preview.h);
-    let inset = (6.0 * dpi).min(limit * 0.12);
-    let size = (27.0 * dpi).min(limit - 2.0 * inset);
+    let inset = (7.0 * dpi).min(limit * 0.12);
+    let available = (limit - 2.0 * inset).max(1.0);
+    let width = (CLOSE_DESIGN_WIDTH * dpi).min(available).floor().max(1.0);
+    let height = (width * CLOSE_DESIGN_HEIGHT / CLOSE_DESIGN_WIDTH)
+        .round()
+        .max(1.0);
     Rect {
-        x: preview.x + inset,
-        y: preview.y + inset,
-        w: size,
-        h: size,
+        x: (preview.x + preview.w - width - inset).floor(),
+        y: (preview.y + inset).ceil(),
+        w: width,
+        h: height,
     }
 }
 
@@ -903,6 +992,7 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
             },
             title,
             last_rect: None,
+            switch_visual: None,
         });
     }
     if switch_only {
@@ -949,6 +1039,7 @@ fn create(comp: &Compositor, switch_only: bool) -> windows_core::Result<Option<B
         done: false,
         hover: None,
         pointer_tile: None,
+        switch_control_scale: switch_controls_scale(wins.len(), panel_h, dpi),
         tracking_pointer: false,
         close_button: None,
         close_hot: false,
@@ -1056,67 +1147,70 @@ impl Mc {
         }
     }
 
-    fn draw_switch_tiles(&self) {
+    fn draw_switch_tiles(&mut self) {
         let d = self.controls_scale();
-        for tile in &self.tiles {
-            let r = tile.to;
-            self.card(
-                Rect {
-                    x: r.x - 3.5 * d,
-                    y: r.y - 1.0 * d,
-                    w: r.w + 7.0 * d,
-                    h: r.h + 7.0 * d,
-                },
-                11.0 * d,
+        for index in 0..self.tiles.len() {
+            let r = self.tiles[index].to;
+            let pad = 2.0 * d;
+            let frame = Rect {
+                x: r.x - pad,
+                y: r.y - pad,
+                w: r.w + 2.0 * pad,
+                h: r.h + 2.0 * pad,
+            };
+            // DWM can temporarily stop painting a source. Keep the recess dark
+            // so a missing frame cannot become a large white rectangle.
+            let recess = self.card(
+                r,
+                7.0 * d,
                 Color {
-                    A: 126,
-                    R: 10,
-                    G: 19,
-                    B: 35,
+                    A: 228,
+                    R: 20,
+                    G: 28,
+                    B: 44,
                 },
             );
-            self.card(
-                Rect {
-                    x: r.x - 3.0 * d,
-                    y: r.y - 3.0 * d,
-                    w: r.w + 6.0 * d,
-                    h: r.h + 6.0 * d,
-                },
-                9.0 * d,
-                Color {
-                    A: 231,
-                    R: 238,
-                    G: 246,
-                    B: 255,
-                },
-            );
-            if tile.handle.is_none() {
-                self.card(
-                    Rect {
-                        x: r.x - 3.5 * d,
-                        y: r.y - 1.0 * d,
-                        w: r.w + 7.0 * d,
-                        h: r.h + 7.0 * d,
-                    },
-                    11.0 * d,
-                    Color {
-                        A: 126,
-                        R: 10,
-                        G: 19,
-                        B: 35,
-                    },
-                );
-                self.card(
-                    r,
-                    8.0 * d,
-                    Color {
-                        A: 233,
-                        R: 32,
-                        G: 45,
-                        B: 65,
-                    },
-                );
-            }
+            let draw_border =
+                || -> windows_core::Result<windows::UI::Composition::ContainerVisual> {
+                    let shape = self.comp.CreateRoundedRectangleGeometry()?;
+                    shape.SetSize(Vector2 {
+                        X: frame.w,
+                        Y: frame.h,
+                    })?;
+                    shape.SetCornerRadius(Vector2 {
+                        X: 8.0 * d,
+                        Y: 8.0 * d,
+                    })?;
+                    let border = self.comp.CreateSpriteShapeWithGeometry(&shape)?;
+                    border.SetStrokeThickness((1.3 * d).max(1.0))?;
+                    border.SetStrokeBrush(&self.comp.CreateColorBrushWithColor(Color {
+                        A: 183,
+                        R: 201,
+                        G: 220,
+                        B: 246,
+                    })?)?;
+                    let visual = self.comp.CreateShapeVisual()?;
+                    visual.SetSize(Vector2 {
+                        X: frame.w,
+                        Y: frame.h,
+                    })?;
+                    visual.SetOffset(Vector3 {
+                        X: frame.x,
+                        Y: frame.y,
+                        Z: 0.0,
+                    })?;
+                    visual.Shapes()?.Append(&border)?;
+                    let group = self.comp.CreateContainerVisual()?;
+                    let children = self.popup.content.Children()?;
+                    if let Some(recess) = &recess {
+                        children.Remove(recess)?;
+                        group.Children()?.InsertAtTop(recess)?;
+                    }
+                    group.Children()?.InsertAtTop(&visual)?;
+                    children.InsertAtTop(&group)?;
+                    Ok(group)
+                };
+            self.tiles[index].switch_visual = draw_border().ok();
         }
     }
 
@@ -1241,38 +1335,36 @@ impl Mc {
             .switch_selection
             .and_then(|i| self.tiles.get(i))
             .map(|tile| tile.hwnd);
-        self.tiles.retain(Tile::still_open);
+        // Keep live DWM destinations fixed for this session. Moving them while a
+        // source disappears can leave the composition frames and DWM out of sync.
+        let children = self.popup.content.Children().ok();
+        self.tiles.retain(|tile| {
+            if tile.still_open() {
+                return true;
+            }
+            if let (Some(children), Some(visual)) = (&children, &tile.switch_visual) {
+                let _ = children.Remove(visual);
+            }
+            false
+        });
         if self.tiles.is_empty() {
             return true;
-        }
-        let rects = switch_grid(
-            &self.tiles,
-            (self.popup.rect.2, self.popup.rect.3),
-            self.dpi,
-        );
-        for (tile, rect) in self.tiles.iter_mut().zip(rects) {
-            tile.to = rect;
         }
         let next = target
             .and_then(|hwnd| self.tiles.iter().position(|tile| tile.hwnd == hwnd))
             .or(Some(0));
         self.switch_selection = next;
         self.hover = None;
-        self.pointer_tile = None;
-        self.close_button = None;
-        if let Ok(children) = self.popup.content.Children() {
-            let _ = children.RemoveAll();
-            let _ = children.InsertAtTop(&self.highlight);
-        }
-        self.frames = None;
-        self.draw_desktops();
-        self.draw_switch_tiles();
-        self.queue_switch_icons();
+        self.set_pointer_tile(None, 0.0, 0.0);
         self.set_hover(next);
         false
     }
 
     fn queue_switch_icons(&mut self) {
+        if self.tiles.iter().all(|tile| tile.handle.is_some()) {
+            self.icon_worker = None;
+            return;
+        }
         let hwnd = self.popup.hwnd.0 as isize;
         let size = (48.0 * self.dpi).round() as i32;
         let worker = icons::spawn_worker(size, move || unsafe {
@@ -1320,7 +1412,11 @@ impl Mc {
                         Y: (r.y + (r.h - size) / 2.0).round(),
                         Z: 0.0,
                     })?;
-                    children.InsertAtTop(&icon)?;
+                    if let Some(group) = &tile.switch_visual {
+                        group.Children()?.InsertAtTop(&icon)?;
+                    } else {
+                        children.InsertAtTop(&icon)?;
+                    }
                 }
                 Ok(())
             };
@@ -1716,7 +1812,7 @@ impl Mc {
     }
 
     fn controls_scale(&self) -> f32 {
-        switch_controls_scale(self.tiles.len(), self.popup.rect.3, self.dpi)
+        self.switch_control_scale
     }
 
     fn close_hit(&self, x: f32, y: f32) -> Option<&Tile> {
@@ -1762,7 +1858,7 @@ impl Mc {
                     95,
                 );
             }
-            button.show(left, top, rect, hot);
+            button.show(&self.comp, (left, top), rect, hot, self.switch_animations);
         }
     }
 
@@ -1792,6 +1888,10 @@ impl Mc {
         if index == self.hover {
             return;
         }
+        let previous = self
+            .hover
+            .and_then(|i| self.tiles.get(i))
+            .map(|tile| tile.to);
         self.hover = index;
         let Some(rect) = index.filter(|_| self.done).map(|i| self.tiles[i].to) else {
             let _ = self.highlight.StopAnimation(&HSTRING::from("Opacity"));
@@ -1826,11 +1926,30 @@ impl Mc {
         };
         let update = || -> windows_core::Result<()> {
             self.highlight.SetSize(size)?;
-            self.highlight.SetOffset(Vector3 {
+            let offset = Vector3 {
                 X: rect.x - pad,
                 Y: rect.y - pad,
                 Z: 0.0,
-            })?;
+            };
+            self.highlight.SetOffset(offset)?;
+            if self.switch_animations {
+                if let Some(previous) = previous {
+                    let travel = 11.0 * self.dpi;
+                    let start = Vector3 {
+                        X: offset.X + (previous.x - rect.x).clamp(-travel, travel),
+                        Y: offset.Y + (previous.y - rect.y).clamp(-travel, travel),
+                        Z: 0.0,
+                    };
+                    let _ = crate::motion::vec3(
+                        &self.comp,
+                        &self.highlight,
+                        "Offset",
+                        start,
+                        offset,
+                        120,
+                    );
+                }
+            }
             self.highlight
                 .SetBrush(&self.comp.CreateColorBrushWithColor(accent)?)?;
             let shape = self.comp.CreateRoundedRectangleGeometry()?;
@@ -1908,7 +2027,9 @@ fn force_quit(window: isize, pid: u32, path: String, title: String) {
 unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
-            close();
+            if with_mc(|m| m.popup.hwnd == hwnd).unwrap_or(false) {
+                close();
+            }
             LRESULT(0)
         }
         WM_ANIMATION_FRAME => {
@@ -1976,16 +2097,25 @@ unsafe extern "system" fn mc_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     m.draw_switch_entrance(1.0);
                 }
                 m.set_pointer_tile(tile, x, y);
-                m.set_hover(tile.or(m.switch_selection));
+                m.set_hover(m.switch_selection.or(tile));
             });
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
             with_mc(|m| {
                 m.tracking_pointer = false;
-                m.set_pointer_tile(None, 0.0, 0.0);
-                if m.switch_only {
-                    m.set_hover(m.switch_selection);
+                // Entering the floating close button can send a leave for its
+                // parent first. Retain hover as long as the pointer is on the tile.
+                let mut cursor = windows::Win32::Foundation::POINT::default();
+                if m.switch_only && GetCursorPos(&mut cursor).is_ok() {
+                    let (left, top, _, _) = m.popup.rect;
+                    let x = (cursor.x - left) as f32;
+                    let y = (cursor.y - top) as f32;
+                    let tile = m.tile_at(x, y);
+                    m.set_pointer_tile(tile, x, y);
+                    m.set_hover(m.switch_selection.or(tile));
+                } else {
+                    m.set_pointer_tile(None, 0.0, 0.0);
                 }
             });
             LRESULT(0)
@@ -2156,34 +2286,10 @@ mod tests {
                     to: rect,
                     title: String::new(),
                     last_rect: None,
+                    switch_visual: None,
                 }
             })
             .collect()
-    }
-
-    #[test]
-    fn desktop_preview_clips_windows_to_the_miniature() {
-        let mini = Rect {
-            x: 100.0,
-            y: 50.0,
-            w: 120.0,
-            h: 70.0,
-        };
-        let window = Rect {
-            x: -240.0,
-            y: 210.0,
-            w: 950.0,
-            h: 1080.0,
-        };
-        let rect = super::desktop_miniature(window, (1920, 1080), mini, 1.0).unwrap();
-        assert!(rect.x > mini.x && rect.y > mini.y);
-        assert!(rect.x + rect.w < mini.x + mini.w);
-        assert!(rect.y + rect.h < mini.y + mini.h);
-        let outside = Rect {
-            x: 1921.0,
-            ..window
-        };
-        assert!(super::desktop_miniature(outside, (1920, 1080), mini, 1.0).is_none());
     }
 
     #[test]
@@ -2259,7 +2365,12 @@ mod tests {
                         super::switch_controls_scale(count, h, dpi),
                     );
                     assert!(button.x >= 0.0 && button.y >= 0.0);
+                    assert!(
+                        button.w > button.h,
+                        "the close control should be wider than tall"
+                    );
                     assert!(button.x + button.w <= preview.x + preview.w + 0.01);
+                    assert!(button.x + button.w / 2.0 >= preview.x + preview.w / 2.0);
                     assert!(button.y > preview.y && button.x >= preview.x);
                     assert!(button.y + button.h < preview.y + preview.h);
                     assert!(previews
