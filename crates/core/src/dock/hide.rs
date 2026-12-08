@@ -56,7 +56,7 @@ impl RevealZone {
             return false;
         }
         let entered = *self.entered_at.get_or_insert(now);
-        if now.saturating_duration_since(entered) < Duration::from_millis(110) {
+        if now.saturating_duration_since(entered) < Duration::from_millis(50) {
             return false;
         }
         self.waiting_for_exit = true;
@@ -82,8 +82,8 @@ mod tests {
         assert!(!edge.should_reveal(at(200), true));
         assert!(!edge.should_reveal(at(210), false));
         assert!(!edge.should_reveal(at(220), true));
-        assert!(!edge.should_reveal(at(329), true));
-        assert!(edge.should_reveal(at(330), true));
+        assert!(!edge.should_reveal(at(269), true));
+        assert!(edge.should_reveal(at(270), true));
         assert!(!edge.should_reveal(at(500), true));
     }
 
@@ -95,8 +95,8 @@ mod tests {
         assert!(!edge.should_reveal(at(0), true));
         assert!(!edge.should_reveal(at(80), false));
         assert!(!edge.should_reveal(at(200), true));
-        assert!(!edge.should_reveal(at(300), true));
-        assert!(edge.should_reveal(at(310), true));
+        assert!(!edge.should_reveal(at(249), true));
+        assert!(edge.should_reveal(at(250), true));
     }
 
     #[test]
